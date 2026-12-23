@@ -1,38 +1,138 @@
-"""Patch Capacitor-generated Android project with Tally hardware volume keys and app icons."""
+"""Patch Capacitor-generated Android project with volume keys, adaptive status bar, native haptics, and icons."""
 
 from pathlib import Path
+import xml.etree.ElementTree as ET
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
-ANDROID_RES = ROOT / "android" / "app" / "src" / "main" / "res"
-MAIN_JAVA_CANDIDATES = list(
-    (ROOT / "android" / "app" / "src" / "main" / "java").rglob("MainActivity.java")
-)
+ANDROID_MAIN = ROOT / "android" / "app" / "src" / "main"
+ANDROID_RES = ANDROID_MAIN / "res"
+MAIN_JAVA_CANDIDATES = list((ANDROID_MAIN / "java").rglob("MainActivity.java"))
 
 MAIN_ACTIVITY_CONTENT = """package com.tallyplustimer.app;
 
+import android.content.Context;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.view.KeyEvent;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private static final int LIGHT_BG = Color.parseColor("#F8F9FB");
+    private static final int DARK_BG = Color.parseColor("#0D1016");
+
     private volatile boolean tallyVolumeActive = true;
+    private volatile boolean currentIsDark = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applySystemBars(currentIsDark);
         if (getBridge() != null && getBridge().getWebView() != null) {
             WebView webView = getBridge().getWebView();
-            webView.addJavascriptInterface(new VolumeBridge(), "TPTNative");
+            webView.addJavascriptInterface(new TPTBridge(), "TPTNative");
         }
     }
 
-    public class VolumeBridge {
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applySystemBars(currentIsDark);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBars(boolean isDark) {
+        Window window = getWindow();
+        if (window == null) return;
+        int bgColor = isDark ? DARK_BG : LIGHT_BG;
+
+        WindowCompat.setDecorFitsSystemWindows(window, true);
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        );
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(bgColor);
+        window.setNavigationBarColor(bgColor);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (window.getDecorView() != null) {
+            window.getDecorView().setBackgroundColor(bgColor);
+        }
+
+        WindowInsetsControllerCompat controller =
+            WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller != null) {
+            controller.setAppearanceLightStatusBars(!isDark);
+            controller.setAppearanceLightNavigationBars(!isDark);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private Vibrator getDeviceVibrator() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+            return vm != null ? vm.getDefaultVibrator() : null;
+        }
+        return (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void triggerNativeHaptic(String kind) {
+        Vibrator vibrator = getDeviceVibrator();
+        if (vibrator == null || !vibrator.hasVibrator()) return;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            boolean hasAmp = vibrator.hasAmplitudeControl();
+            VibrationEffect effect;
+            if ("decrement".equals(kind)) {
+                effect = VibrationEffect.createOneShot(16, hasAmp ? 180 : VibrationEffect.DEFAULT_AMPLITUDE);
+            } else if ("interval".equals(kind) || "work".equals(kind)) {
+                effect = VibrationEffect.createWaveform(new long[]{0, 75, 50, 75}, -1);
+            } else if ("rest".equals(kind)) {
+                effect = VibrationEffect.createOneShot(160, VibrationEffect.DEFAULT_AMPLITUDE);
+            } else if ("target".equals(kind)) {
+                effect = VibrationEffect.createWaveform(new long[]{0, 55, 40, 55, 40, 120}, -1);
+            } else if ("complete".equals(kind)) {
+                effect = VibrationEffect.createWaveform(new long[]{0, 180, 90, 180, 90, 280}, -1);
+            } else {
+                effect = VibrationEffect.createOneShot(24, hasAmp ? 230 : VibrationEffect.DEFAULT_AMPLITUDE);
+            }
+            vibrator.vibrate(effect);
+        } else {
+            long duration = "decrement".equals(kind) ? 16L : 24L;
+            vibrator.vibrate(duration);
+        }
+    }
+
+    public class TPTBridge {
         @JavascriptInterface
         public void setVolumeMode(boolean enabled) {
             tallyVolumeActive = enabled;
+        }
+
+        @JavascriptInterface
+        public void setTheme(boolean isDark) {
+            currentIsDark = isDark;
+            runOnUiThread(() -> applySystemBars(isDark));
+        }
+
+        @JavascriptInterface
+        public void haptic(String kind) {
+            runOnUiThread(() -> triggerNativeHaptic(kind != null ? kind : "tap"));
         }
     }
 
@@ -68,6 +168,65 @@ def patch_main_activity() -> None:
     target = MAIN_JAVA_CANDIDATES[0]
     target.write_text(MAIN_ACTIVITY_CONTENT, encoding="utf-8")
     print(f"Patched {target}")
+
+
+def patch_manifest() -> None:
+    manifest_path = ANDROID_MAIN / "AndroidManifest.xml"
+    if not manifest_path.exists():
+        print("AndroidManifest.xml not found, skipping VIBRATE permission patch")
+        return
+    content = manifest_path.read_text(encoding="utf-8")
+    perm = '<uses-permission android:name="android.permission.VIBRATE" />'
+    if "android.permission.VIBRATE" not in content:
+        content = content.replace("</manifest>", f"    {perm}\n</manifest>", 1)
+        manifest_path.write_text(content, encoding="utf-8")
+        print("Added VIBRATE permission to AndroidManifest.xml")
+
+
+def patch_styles() -> None:
+    styles_path = ANDROID_RES / "values" / "styles.xml"
+    if not styles_path.exists():
+        print("styles.xml not found, skipping status bar style patch")
+        return
+
+    xml_text = styles_path.read_text(encoding="utf-8")
+    ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+    ET.register_namespace("tools", "http://schemas.android.com/tools")
+    root = ET.fromstring(xml_text)
+
+    tools_ns = "{http://schemas.android.com/tools}"
+    desired_items = [
+        ("android:windowBackground", "#F8F9FB", None),
+        ("android:statusBarColor", "#F8F9FB", None),
+        ("android:navigationBarColor", "#F8F9FB", None),
+        ("android:windowLightStatusBar", "true", "23"),
+        ("android:windowLightNavigationBar", "true", "27"),
+        ("android:windowOptOutEdgeToEdgeEnforcement", "true", "35"),
+    ]
+
+    for style in root.findall("style"):
+        name = style.get("name", "")
+        if name in ("AppTheme.NoActionBar", "AppTheme.NoActionBarLaunch"):
+            existing = {item.get("name"): item for item in style.findall("item")}
+            for item_name, value, target_api in desired_items:
+                if item_name in existing:
+                    el = existing[item_name]
+                    el.text = value
+                else:
+                    el = ET.SubElement(style, "item", {"name": item_name})
+                    el.text = value
+                if target_api:
+                    el.set(f"{tools_ns}targetApi", target_api)
+
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="    ")
+    styles_path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        + ET.tostring(root, encoding="unicode")
+        + "\n",
+        encoding="utf-8",
+    )
+    print("Patched styles.xml with adaptive light launch status/navigation bars")
 
 
 def make_round_icon(img: Image.Image, size: int) -> Image.Image:
@@ -129,4 +288,6 @@ def update_icons() -> None:
 
 if __name__ == "__main__":
     patch_main_activity()
+    patch_manifest()
+    patch_styles()
     update_icons()

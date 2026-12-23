@@ -51,8 +51,23 @@ function playTone(
   osc.stop(now + durationSec + 0.03);
 }
 
-export function triggerHaptic(pattern: number | number[], enabled: boolean): void {
+export function triggerHaptic(pattern: number | number[], enabled: boolean, cueType?: AlertCueType): void {
   if (!enabled) return;
+  if (typeof window !== 'undefined') {
+    const nativeBridge = (
+      window as unknown as {
+        TPTNative?: { haptic?: (kind: string) => void };
+      }
+    ).TPTNative;
+    if (typeof nativeBridge?.haptic === 'function') {
+      try {
+        nativeBridge.haptic(cueType ?? 'tap');
+        return;
+      } catch {
+        // Fall through to Web Vibration API
+      }
+    }
+  }
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
     try {
       navigator.vibrate(pattern);
@@ -171,7 +186,7 @@ export function fireFeedback(type: AlertCueType, settings: AppSettings): void {
     complete: [200, 90, 200, 90, 320],
   };
 
-  triggerHaptic(patterns[type], settings.hapticsEnabled);
+  triggerHaptic(patterns[type], settings.hapticsEnabled, type);
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {

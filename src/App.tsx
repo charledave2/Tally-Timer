@@ -82,6 +82,12 @@ export default function App() {
     if (meta) {
       meta.setAttribute('content', isDark ? '#0D1016' : '#F8F9FB');
     }
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { setTheme?: (dark: boolean) => void };
+      }
+    ).TPTNative;
+    bridge?.setTheme?.(isDark);
   }, [isDark]);
 
   // Flash cue helper
