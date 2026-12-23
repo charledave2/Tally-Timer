@@ -38,6 +38,7 @@ export const DEFAULT_TIMER_STATE: TimerState = {
   anchorTimestamp: null,
   accumulatedMs: 0,
   lastIntervalCueIndex: 0,
+  overtimeAlerted: false,
   laps: [],
 };
 

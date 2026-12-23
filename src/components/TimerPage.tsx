@@ -27,6 +27,7 @@ interface TimerPageProps {
   flashLabel: string | null;
   onModeChange: (mode: TimerMode) => void;
   onStartPause: () => void;
+  onRestart: () => void;
   onReset: () => void;
   onSave: () => void;
   onLap: () => void;
@@ -80,6 +81,7 @@ export function TimerPage({
   flashLabel,
   onModeChange,
   onStartPause,
+  onRestart,
   onReset,
   onSave,
   onLap,
@@ -117,21 +119,34 @@ export function TimerPage({
   const isRunning = status === 'running';
   const isCompleted = status === 'completed';
   const isStopwatch = config.mode === 'stopwatch';
+  const isOvertime =
+    !isStopwatch && status !== 'idle' && elapsedMs >= config.targetDurationMs;
+  const overtimeMs = isOvertime
+    ? Math.max(0, elapsedMs - config.targetDurationMs)
+    : 0;
 
   const displayMs = isStopwatch
     ? elapsedMs
+    : isOvertime
+    ? overtimeMs
     : Math.max(0, config.targetDurationMs - elapsedMs);
 
   const progressRatio = isStopwatch
     ? (elapsedMs % (config.intervalCueMs > 0 ? config.intervalCueMs : 60_000)) /
       (config.intervalCueMs > 0 ? config.intervalCueMs : 60_000)
+    : isOvertime
+    ? 1
     : config.targetDurationMs > 0
     ? Math.max(0, Math.min(1, displayMs / config.targetDurationMs))
     : 0;
 
   const statusText =
     flashLabel ||
-    (isCompleted
+    (isOvertime
+      ? status === 'paused'
+        ? 'Overtime · Paused'
+        : 'Overtime'
+      : isCompleted
       ? 'Completed'
       : isRunning
       ? isStopwatch
@@ -144,18 +159,22 @@ export function TimerPage({
       : 'Countdown');
 
   const clockSizeClass =
-    displayMs >= 3_600_000 || settings.showMilliseconds
+    displayMs >= 3_600_000 || settings.showMilliseconds || isOvertime
       ? 'text-[clamp(2.35rem,11vw,4rem)] landscape:text-[clamp(2rem,8.5vh,3.75rem)]'
       : 'text-[clamp(3.6rem,18vw,6rem)] landscape:text-[clamp(3rem,13vh,5.25rem)]';
 
   return (
     <div className="relative flex-1 flex flex-col justify-between min-h-0">
-      {/* Subtle full-canvas flash overlay on alert / completion */}
+      {/* Subtle full-canvas flash overlay on alert / overtime */}
       {settings.visualFlashEnabled && flashToken > 0 && (
         <div
           key={flashToken}
           aria-hidden="true"
-          className="pointer-events-none fixed inset-0 z-20 ring-4 ring-inset ring-accent/60 bg-accent/5 animate-alert-flash"
+          className={`pointer-events-none fixed inset-0 z-20 ring-4 ring-inset animate-alert-flash ${
+            isOvertime
+              ? 'ring-red-500/70 bg-red-500/8'
+              : 'ring-accent/60 bg-accent/5'
+          }`}
         />
       )}
 
@@ -180,11 +199,23 @@ export function TimerPage({
         {/* Focal clock + progress bar + mode pill */}
         <div className="flex-1 flex flex-col items-center justify-center py-4 sm:py-8 landscape:py-2 landscape:col-span-6 min-h-0 min-w-0">
           <span
-            className={`text-xs font-medium tracking-wide mb-2 sm:mb-3 ${
-              isCompleted ? 'text-accent' : 'text-ink-muted'
+            className={`inline-flex items-center gap-1.5 text-xs font-medium tracking-wide mb-2 sm:mb-3 ${
+              isOvertime
+                ? 'text-red-600 dark:text-red-400 font-semibold'
+                : isCompleted
+                ? 'text-accent'
+                : 'text-ink-muted'
             }`}
           >
-            {statusText}
+            {isOvertime && (
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full bg-red-500 ${
+                  isRunning ? 'animate-pulse' : ''
+                }`}
+              />
+            )}
+            <span>{statusText}</span>
           </span>
 
           <button
@@ -192,19 +223,30 @@ export function TimerPage({
             onClick={() => {
               if (!isStopwatch && !isRunning) openConfig();
             }}
-            className={`font-bold tabular-nums text-ink leading-none tracking-tight select-none transition-opacity ${
+            className={`font-bold tabular-nums leading-none tracking-tight select-none transition-colors ${
+              isOvertime ? 'text-red-600 dark:text-red-400' : 'text-ink'
+            } ${
               !isStopwatch && !isRunning ? 'cursor-pointer hover:opacity-80' : 'cursor-default'
             } ${clockSizeClass}`}
           >
+            {isOvertime ? '+' : ''}
             {formatClock(displayMs, { showMs: settings.showMilliseconds })}
           </button>
 
           <div className="mt-4 sm:mt-5 w-44 sm:w-56 h-1.5 rounded-full bg-surface-subtle overflow-hidden">
             <div
-              className="h-full rounded-full bg-accent transition-[width] duration-100 ease-linear"
+              className={`h-full rounded-full transition-[width,background-color] duration-100 ease-linear ${
+                isOvertime ? 'bg-red-500' : 'bg-accent'
+              }`}
               style={{ width: `${Math.round(progressRatio * 100)}%` }}
             />
           </div>
+
+          {isOvertime && (
+            <span className="mt-2 text-[11px] font-mono tabular-nums text-ink-muted">
+              Set {formatClock(config.targetDurationMs)}
+            </span>
+          )}
 
           {!focusMode && (
             <div
@@ -310,24 +352,45 @@ export function TimerPage({
           )}
 
           {!focusMode && (
-            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+            <div
+              className={`grid gap-2 sm:gap-3 ${
+                isOvertime ? 'grid-cols-3' : 'grid-cols-2'
+              }`}
+            >
               <button
                 type="button"
                 onClick={onReset}
                 disabled={elapsedMs === 0 && status === 'idle'}
-                className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-2 text-sm font-medium text-ink disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium text-ink disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
-                <RotateCcw className="w-[17px] h-[17px] text-ink-muted" />
+                <RotateCcw className="w-[16px] h-[16px] sm:w-[17px] sm:h-[17px] text-ink-muted shrink-0" />
                 <span>Reset</span>
               </button>
+
+              {isOvertime && (
+                <button
+                  type="button"
+                  onClick={onRestart}
+                  className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium text-ink cursor-pointer"
+                >
+                  <Play className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-ink-muted fill-current shrink-0" />
+                  <span>Restart</span>
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={onSave}
                 disabled={elapsedMs === 0 && status === 'idle'}
-                className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-2 text-sm font-medium text-ink disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                className={`tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
+                  isOvertime ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-ink'
+                }`}
               >
-                <Save className="w-[17px] h-[17px] text-accent" />
+                <Save
+                  className={`w-[16px] h-[16px] sm:w-[17px] sm:h-[17px] shrink-0 ${
+                    isOvertime ? 'text-red-500' : 'text-accent'
+                  }`}
+                />
                 <span>Save</span>
               </button>
             </div>

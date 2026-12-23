@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertCircle,
   Calendar,
   Dumbbell,
   Flag,
@@ -254,44 +255,92 @@ export function HistorySheet({
                       </div>
                     </>
                   ) : (
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
-                        {isStopwatchRec ? (
-                          <Timer className="w-5 h-5" aria-hidden="true" />
-                        ) : (
-                          <Hourglass className="w-5 h-5" aria-hidden="true" />
-                        )}
-                      </div>
+                    (() => {
+                      const hasOvertime =
+                        !isStopwatchRec &&
+                        typeof rec.overtimeMs === 'number' &&
+                        rec.overtimeMs > 0;
+                      return (
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              hasOvertime
+                                ? 'bg-red-500/12 text-red-600 dark:text-red-400'
+                                : 'bg-accent-soft text-accent'
+                            }`}
+                          >
+                            {isStopwatchRec ? (
+                              <Timer className="w-5 h-5" aria-hidden="true" />
+                            ) : (
+                              <Hourglass className="w-5 h-5" aria-hidden="true" />
+                            )}
+                          </div>
 
-                      <div className="min-w-0 flex-1">
-                        <div className="font-mono text-xl font-bold tabular-nums text-ink leading-tight">
-                          {formatClock(rec.durationMs ?? 0, { showMs: isStopwatchRec })}
-                        </div>
-                        <div className="mt-1 flex items-center gap-2 text-xs text-ink-muted leading-none tabular-nums">
-                          <span>{formatDateShort(rec.timestamp)}</span>
-                          {isStopwatchRec && (rec.lapCount ?? 0) > 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="inline-flex items-center gap-1">
-                                <Flag className="w-3 h-3 text-accent shrink-0" aria-hidden="true" />
-                                <span>
-                                  {rec.lapCount} {rec.lapCount === 1 ? 'lap' : 'laps'}
-                                </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-baseline flex-wrap gap-x-2 gap-y-0.5">
+                              <span
+                                className={`font-mono text-xl font-bold tabular-nums leading-tight ${
+                                  hasOvertime
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : 'text-ink'
+                                }`}
+                              >
+                                {formatClock(rec.durationMs ?? 0, {
+                                  showMs: isStopwatchRec,
+                                })}
                               </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
+                              {hasOvertime && (
+                                <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold tabular-nums text-red-600 dark:text-red-400">
+                                  <AlertCircle
+                                    className="w-3 h-3 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    +{formatClock(rec.overtimeMs ?? 0)} OT
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs text-ink-muted leading-none tabular-nums">
+                              {hasOvertime &&
+                                typeof rec.targetDurationMs === 'number' && (
+                                  <>
+                                    <span>
+                                      Set {formatClock(rec.targetDurationMs)}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                  </>
+                                )}
+                              <span>{formatDateShort(rec.timestamp)}</span>
+                              {isStopwatchRec && (rec.lapCount ?? 0) > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1">
+                                    <Flag
+                                      className="w-3 h-3 text-accent shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {rec.lapCount}{' '}
+                                      {rec.lapCount === 1 ? 'lap' : 'laps'}
+                                    </span>
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
 
-                      <button
-                        type="button"
-                        onClick={() => onDelete(rec.id)}
-                        aria-label="Delete saved record"
-                        className="w-9 h-9 rounded-full flex items-center justify-center text-ink-muted hover:text-red-600 dark:hover:text-red-400 hover:bg-surface-subtle cursor-pointer shrink-0 transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
+                          <button
+                            type="button"
+                            onClick={() => onDelete(rec.id)}
+                            aria-label="Delete saved record"
+                            className="w-9 h-9 rounded-full flex items-center justify-center text-ink-muted hover:text-red-600 dark:hover:text-red-400 hover:bg-surface-subtle cursor-pointer shrink-0 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })()
                   )}
                 </article>
               );

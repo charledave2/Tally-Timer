@@ -32,6 +32,7 @@ export interface TimerState {
   anchorTimestamp: number | null; // Date.now() when started/resumed
   accumulatedMs: number; // elapsed banked before current segment
   lastIntervalCueIndex: number; // prevents duplicate periodic alerts
+  overtimeAlerted?: boolean; // prevents duplicate complete alert when countdown enters overtime
   laps: LapEntry[]; // stopwatch only
 }
 
@@ -44,6 +45,8 @@ export interface SavedRecord {
   count?: number;
   goal?: number | null;
   durationMs?: number;
+  targetDurationMs?: number; // original countdown duration
+  overtimeMs?: number; // time elapsed past countdown target
   lapCount?: number;
   title?: string;
   category?: TallyCategory;

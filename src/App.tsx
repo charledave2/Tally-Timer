@@ -134,14 +134,12 @@ export default function App() {
         const activeSettings = settingsRef.current;
 
         if (config.mode === 'countdown') {
-          if (elapsed >= config.targetDurationMs) {
+          if (elapsed >= config.targetDurationMs && !prev.overtimeAlerted) {
             fireFeedback('complete', activeSettings);
-            triggerVisualFlash('Completed');
+            triggerVisualFlash('Overtime');
             return {
               ...prev,
-              status: 'completed',
-              anchorTimestamp: null,
-              accumulatedMs: config.targetDurationMs,
+              overtimeAlerted: true,
             };
           }
 
@@ -197,9 +195,18 @@ export default function App() {
   const elapsedMs = getTimerElapsedMs(timer, nowMs);
   const tallyElapsedMs =
     tally.startedAt !== null ? Math.max(0, nowMs - tally.startedAt) : 0;
+  const isCountdownOvertime =
+    timer.config.mode === 'countdown' &&
+    timer.status !== 'idle' &&
+    elapsedMs >= timer.config.targetDurationMs;
+  const countdownOvertimeMs = isCountdownOvertime
+    ? Math.max(0, elapsedMs - timer.config.targetDurationMs)
+    : 0;
   const timerClockMs =
     timer.config.mode === 'countdown'
-      ? Math.max(0, timer.config.targetDurationMs - elapsedMs)
+      ? isCountdownOvertime
+        ? countdownOvertimeMs
+        : Math.max(0, timer.config.targetDurationMs - elapsedMs)
       : elapsedMs;
 
   // Dynamic document title when timer is running
@@ -208,8 +215,9 @@ export default function App() {
       document.title = 'Tally Plus Timer';
       return;
     }
-    document.title = `${formatClock(timerClockMs)} · Tally Plus Timer`;
-  }, [timer.status, timerClockMs]);
+    const prefix = isCountdownOvertime ? '+' : '';
+    document.title = `${prefix}${formatClock(timerClockMs)} · Tally Plus Timer`;
+  }, [timer.status, timerClockMs, isCountdownOvertime]);
 
   // Tally Handlers
   const handleIncrement = useCallback(() => {
@@ -334,6 +342,7 @@ export default function App() {
           anchorTimestamp: now,
           accumulatedMs: 0,
           lastIntervalCueIndex: 0,
+          overtimeAlerted: false,
           laps: [],
         };
       }
@@ -347,6 +356,22 @@ export default function App() {
     });
   }, []);
 
+  const handleRestartTimer = useCallback(() => {
+    primeAudioContext();
+    const now = Date.now();
+    setNowMs(now);
+    fireFeedback('tap', settingsRef.current);
+    setTimer((prev) => ({
+      ...prev,
+      status: 'running',
+      anchorTimestamp: now,
+      accumulatedMs: 0,
+      lastIntervalCueIndex: 0,
+      overtimeAlerted: false,
+      laps: [],
+    }));
+  }, []);
+
   const handleResetTimer = useCallback(() => {
     setNowMs(Date.now());
     setTimer((prev) => {
@@ -358,25 +383,52 @@ export default function App() {
         anchorTimestamp: null,
         accumulatedMs: 0,
         lastIntervalCueIndex: 0,
+        overtimeAlerted: false,
         laps: [],
       };
     });
   }, []);
 
   const handleSaveTimer = useCallback(() => {
-    const currentElapsed = getTimerElapsedMs(timer, Date.now());
+    const now = Date.now();
+    const currentElapsed = getTimerElapsedMs(timer, now);
     if (currentElapsed === 0 && timer.status === 'idle') return;
     primeAudioContext();
+    const isCountdown = timer.config.mode === 'countdown';
+    const overtimeMs =
+      isCountdown && currentElapsed > timer.config.targetDurationMs
+        ? currentElapsed - timer.config.targetDurationMs
+        : 0;
     const record: SavedRecord = {
-      id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `rec-${now}-${Math.random().toString(36).slice(2, 6)}`,
       kind: timer.config.mode,
-      timestamp: Date.now(),
+      timestamp: now,
       durationMs: currentElapsed,
+      targetDurationMs: isCountdown ? timer.config.targetDurationMs : undefined,
+      overtimeMs: isCountdown ? overtimeMs : undefined,
       lapCount: timer.config.mode === 'stopwatch' ? timer.laps.length : 0,
     };
     setRecords((prev) => [record, ...prev].slice(0, 100));
     fireFeedback('tap', settingsRef.current);
-    showToast(`Saved ${timer.config.mode}: ${formatClock(currentElapsed)}`);
+
+    if (isCountdown) {
+      setNowMs(now);
+      setTimer((prev) => ({
+        ...prev,
+        status: 'idle',
+        anchorTimestamp: null,
+        accumulatedMs: 0,
+        lastIntervalCueIndex: 0,
+        overtimeAlerted: false,
+        laps: [],
+      }));
+    }
+
+    if (isCountdown && overtimeMs > 0) {
+      showToast(`Saved countdown (+${formatClock(overtimeMs)} OT)`);
+    } else {
+      showToast(`Saved ${timer.config.mode}: ${formatClock(currentElapsed)}`);
+    }
   }, [timer, showToast]);
 
   const handleLap = useCallback(() => {
@@ -415,6 +467,7 @@ export default function App() {
         anchorTimestamp: null,
         accumulatedMs: 0,
         lastIntervalCueIndex: 0,
+        overtimeAlerted: false,
         laps: [],
       };
     });
@@ -422,14 +475,21 @@ export default function App() {
 
   const handleUpdateTimerConfig = useCallback((patch: Partial<TimerConfig>) => {
     setNowMs(Date.now());
-    setTimer((prev) => ({
-      ...prev,
-      config: { ...prev.config, ...patch },
-      status: prev.status === 'completed' || prev.status === 'running' ? 'idle' : prev.status,
-      anchorTimestamp: prev.status === 'running' ? null : prev.anchorTimestamp,
-      accumulatedMs: prev.status === 'running' ? 0 : prev.accumulatedMs,
-      lastIntervalCueIndex: 0,
-    }));
+    setTimer((prev) => {
+      const shouldReset =
+        prev.status === 'completed' ||
+        prev.status === 'running' ||
+        (patch.targetDurationMs !== undefined && prev.overtimeAlerted);
+      return {
+        ...prev,
+        config: { ...prev.config, ...patch },
+        status: shouldReset ? 'idle' : prev.status,
+        anchorTimestamp: shouldReset ? null : prev.anchorTimestamp,
+        accumulatedMs: shouldReset ? 0 : prev.accumulatedMs,
+        lastIntervalCueIndex: 0,
+        overtimeAlerted: false,
+      };
+    });
   }, []);
 
   const handleClearLaps = useCallback(() => {
@@ -702,6 +762,7 @@ export default function App() {
             flashLabel={flashLabel}
             onModeChange={handleModeChange}
             onStartPause={handleStartPause}
+            onRestart={handleRestartTimer}
             onReset={handleResetTimer}
             onSave={handleSaveTimer}
             onLap={handleLap}
