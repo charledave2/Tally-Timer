@@ -1,0 +1,794 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Eye, EyeOff, History, Moon, Sun, Undo2, X } from 'lucide-react';
+import type {
+  AppSettings,
+  AppTab,
+  SavedRecord,
+  TallySavePayload,
+  TallyState,
+  TimerConfig,
+  TimerMode,
+  TimerState,
+  UndoPayload,
+} from './types/app';
+import {
+  loadRecords,
+  loadSettings,
+  loadTally,
+  loadTimerState,
+  saveRecords,
+  saveSettings,
+  saveTally,
+  saveTimerState,
+} from './utils/storage';
+import { formatClock, getTimerElapsedMs } from './utils/time';
+import { fireFeedback, primeAudioContext } from './utils/feedback';
+import { useWakeLock } from './hooks/useWakeLock';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import { TallyPage } from './components/TallyPage';
+import { TimerPage } from './components/TimerPage';
+import { HistorySheet } from './components/HistorySheet';
+import { OnboardingTour } from './components/OnboardingTour';
+import { PWAInstallButton } from './components/PWAInstallButton';
+
+const ONBOARDING_KEY = 'tpt_onboarding_done_v1';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('tally');
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [tally, setTally] = useState<TallyState>(() => loadTally());
+  const [timer, setTimer] = useState<TimerState>(() => loadTimerState());
+  const [records, setRecords] = useState<SavedRecord[]>(() => loadRecords());
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
+  const { isInstallable, isInstalled } = usePWAInstall();
+  const [tourStep, setTourStep] = useState<1 | 2 | null>(() => {
+    try {
+      return localStorage.getItem(ONBOARDING_KEY) === '1' ? null : 1;
+    } catch {
+      return null;
+    }
+  });
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [flashToken, setFlashToken] = useState(0);
+  const [flashLabel, setFlashLabel] = useState<string | null>(null);
+  const [undoToast, setUndoToast] = useState<UndoPayload | null>(null);
+
+  const navSwitcherRef = useRef<HTMLElement | null>(null);
+  const flashTimeoutRef = useRef<number | null>(null);
+  const toastTimeoutRef = useRef<number | null>(null);
+  const settingsRef = useRef(settings);
+  const tallyRef = useRef(tally);
+
+  settingsRef.current = settings;
+  tallyRef.current = tally;
+
+  // Keep screen awake automatically while timer is running
+  useWakeLock(timer.status === 'running');
+
+  // Persist locally
+  useEffect(() => saveSettings(settings), [settings]);
+  useEffect(() => saveTally(tally), [tally]);
+  useEffect(() => saveTimerState(timer), [timer]);
+  useEffect(() => saveRecords(records), [records]);
+
+  // Apply light/dark theme class to <html>
+  const isDark = settings.theme === 'dark';
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', isDark ? '#0D1016' : '#F8F9FB');
+    }
+  }, [isDark]);
+
+  // Flash cue helper
+  const triggerVisualFlash = useCallback((label?: string) => {
+    setFlashToken((t) => t + 1);
+    if (label) {
+      setFlashLabel(label);
+      if (flashTimeoutRef.current) window.clearTimeout(flashTimeoutRef.current);
+      flashTimeoutRef.current = window.setTimeout(() => {
+        setFlashLabel(null);
+      }, 1600);
+    }
+  }, []);
+
+  // Toast helper
+  const showToast = useCallback((message: string, onUndo?: () => void) => {
+    const durationMs = onUndo ? 4500 : 3200;
+    if (toastTimeoutRef.current) window.clearTimeout(toastTimeoutRef.current);
+    setUndoToast({ id: Date.now(), message, durationMs, onUndo });
+    toastTimeoutRef.current = window.setTimeout(() => {
+      setUndoToast(null);
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimeoutRef.current) window.clearTimeout(flashTimeoutRef.current);
+      if (toastTimeoutRef.current) window.clearTimeout(toastTimeoutRef.current);
+    };
+  }, []);
+
+  // Background-safe timer evaluator (wall-clock delta)
+  const evaluateTimer = useCallback(
+    (currentNow: number) => {
+      setNowMs(currentNow);
+
+      setTimer((prev) => {
+        if (prev.status !== 'running' || prev.anchorTimestamp === null) {
+          return prev;
+        }
+
+        const elapsed = Math.max(0, prev.accumulatedMs + (currentNow - prev.anchorTimestamp));
+        const { config } = prev;
+        const activeSettings = settingsRef.current;
+
+        if (config.mode === 'countdown') {
+          if (elapsed >= config.targetDurationMs) {
+            fireFeedback('complete', activeSettings);
+            triggerVisualFlash('Completed');
+            return {
+              ...prev,
+              status: 'completed',
+              anchorTimestamp: null,
+              accumulatedMs: config.targetDurationMs,
+            };
+          }
+
+          if (config.intervalCueMs > 0) {
+            const cueIndex = Math.floor(elapsed / config.intervalCueMs);
+            if (cueIndex > prev.lastIntervalCueIndex) {
+              fireFeedback('interval', activeSettings);
+              triggerVisualFlash('Alert cue');
+              return { ...prev, lastIntervalCueIndex: cueIndex };
+            }
+          }
+          return prev;
+        }
+
+        // Stopwatch periodic cue
+        if (config.intervalCueMs > 0) {
+          const cueIndex = Math.floor(elapsed / config.intervalCueMs);
+          if (cueIndex > prev.lastIntervalCueIndex) {
+            fireFeedback('interval', activeSettings);
+            triggerVisualFlash('Alert cue');
+            return { ...prev, lastIntervalCueIndex: cueIndex };
+          }
+        }
+        return prev;
+      });
+    },
+    [triggerVisualFlash]
+  );
+
+  // Ticker + visibility catch-up (drives both Timer page and independent Tally elapsed clock)
+  const tallyRunning = tally.startedAt !== null;
+  useEffect(() => {
+    if (timer.status !== 'running' && !tallyRunning) return;
+
+    const msRate = timer.status === 'running' && settings.showMilliseconds ? 45 : 200;
+    const id = window.setInterval(() => {
+      evaluateTimer(Date.now());
+    }, msRate);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        evaluateTimer(Date.now());
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [timer.status, tallyRunning, settings.showMilliseconds, evaluateTimer]);
+
+  const elapsedMs = getTimerElapsedMs(timer, nowMs);
+  const tallyElapsedMs =
+    tally.startedAt !== null ? Math.max(0, nowMs - tally.startedAt) : 0;
+  const timerClockMs =
+    timer.config.mode === 'countdown'
+      ? Math.max(0, timer.config.targetDurationMs - elapsedMs)
+      : elapsedMs;
+
+  // Dynamic document title when timer is running
+  useEffect(() => {
+    if (timer.status !== 'running') {
+      document.title = 'Tally Plus Timer';
+      return;
+    }
+    document.title = `${formatClock(timerClockMs)} · Tally Plus Timer`;
+  }, [timer.status, timerClockMs]);
+
+  // Tally Handlers
+  const handleIncrement = useCallback(() => {
+    primeAudioContext();
+    const now = Date.now();
+    setNowMs(now);
+    setTally((prev) => {
+      const nextCount = prev.count + prev.step;
+      const reachedGoal =
+        prev.goal !== null && prev.goal > 0 && prev.count < prev.goal && nextCount >= prev.goal;
+      fireFeedback(reachedGoal ? 'target' : 'tap', settingsRef.current);
+      if (reachedGoal) {
+        showToast(`Goal of ${prev.goal} reached`);
+      }
+      return {
+        ...prev,
+        count: nextCount,
+        startedAt: prev.startedAt ?? now,
+        lastUpdatedAt: now,
+      };
+    });
+  }, [showToast]);
+
+  const handleDecrement = useCallback(() => {
+    primeAudioContext();
+    setTally((prev) => {
+      if (prev.count <= 0) return prev;
+      fireFeedback('decrement', settingsRef.current);
+      return {
+        ...prev,
+        count: Math.max(0, prev.count - prev.step),
+        lastUpdatedAt: Date.now(),
+      };
+    });
+  }, []);
+
+  const handleResetTally = useCallback(() => {
+    const prevCount = tallyRef.current.count;
+    const prevStartedAt = tallyRef.current.startedAt;
+    if (prevCount === 0 && prevStartedAt === null) return;
+    setNowMs(Date.now());
+    setTally((prev) => ({
+      ...prev,
+      count: 0,
+      startedAt: null,
+      lastUpdatedAt: Date.now(),
+    }));
+    showToast('Counter reset', () => {
+      setTally((prev) => ({
+        ...prev,
+        count: prevCount,
+        startedAt: prevStartedAt,
+        lastUpdatedAt: Date.now(),
+      }));
+    });
+  }, [showToast]);
+
+  const handleSaveTally = useCallback(
+    (payload: TallySavePayload) => {
+      const current = tallyRef.current;
+      if (current.count === 0) return;
+      primeAudioContext();
+      const now = Date.now();
+      const durationMs =
+        current.startedAt !== null ? Math.max(0, now - current.startedAt) : 0;
+      const record: SavedRecord = {
+        id: `rec-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'tally',
+        timestamp: now,
+        count: current.count,
+        goal: current.goal,
+        durationMs,
+        title: payload.title,
+        category: payload.category,
+        note: payload.note || undefined,
+      };
+      setRecords((prev) => [record, ...prev].slice(0, 150));
+      setNowMs(now);
+      setTally((prev) => ({
+        ...prev,
+        count: 0,
+        startedAt: null,
+        lastUpdatedAt: now,
+      }));
+      fireFeedback('tap', settingsRef.current);
+      showToast(`Saved "${payload.title}"`);
+    },
+    [showToast]
+  );
+
+  const handleStepChange = useCallback((step: number) => {
+    setTally((prev) => ({ ...prev, step }));
+  }, []);
+
+  const handleGoalChange = useCallback((goal: number | null) => {
+    setTally((prev) => ({ ...prev, goal }));
+  }, []);
+
+  // Timer Handlers
+  const handleStartPause = useCallback(() => {
+    primeAudioContext();
+    const now = Date.now();
+    setNowMs(now);
+
+    setTimer((prev) => {
+      if (prev.status === 'running' && prev.anchorTimestamp !== null) {
+        const banked = prev.accumulatedMs + (now - prev.anchorTimestamp);
+        fireFeedback('tap', settingsRef.current);
+        return {
+          ...prev,
+          status: 'paused',
+          anchorTimestamp: null,
+          accumulatedMs: banked,
+        };
+      }
+
+      if (prev.status === 'completed') {
+        fireFeedback('tap', settingsRef.current);
+        return {
+          ...prev,
+          status: 'running',
+          anchorTimestamp: now,
+          accumulatedMs: 0,
+          lastIntervalCueIndex: 0,
+          laps: [],
+        };
+      }
+
+      fireFeedback('tap', settingsRef.current);
+      return {
+        ...prev,
+        status: 'running',
+        anchorTimestamp: now,
+      };
+    });
+  }, []);
+
+  const handleResetTimer = useCallback(() => {
+    setNowMs(Date.now());
+    setTimer((prev) => {
+      if (prev.accumulatedMs === 0 && prev.status === 'idle') return prev;
+      fireFeedback('decrement', settingsRef.current);
+      return {
+        ...prev,
+        status: 'idle',
+        anchorTimestamp: null,
+        accumulatedMs: 0,
+        lastIntervalCueIndex: 0,
+        laps: [],
+      };
+    });
+  }, []);
+
+  const handleSaveTimer = useCallback(() => {
+    const currentElapsed = getTimerElapsedMs(timer, Date.now());
+    if (currentElapsed === 0 && timer.status === 'idle') return;
+    primeAudioContext();
+    const record: SavedRecord = {
+      id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: timer.config.mode,
+      timestamp: Date.now(),
+      durationMs: currentElapsed,
+      lapCount: timer.config.mode === 'stopwatch' ? timer.laps.length : 0,
+    };
+    setRecords((prev) => [record, ...prev].slice(0, 100));
+    fireFeedback('tap', settingsRef.current);
+    showToast(`Saved ${timer.config.mode}: ${formatClock(currentElapsed)}`);
+  }, [timer, showToast]);
+
+  const handleLap = useCallback(() => {
+    primeAudioContext();
+    const now = Date.now();
+
+    setTimer((prev) => {
+      if (prev.config.mode !== 'stopwatch') return prev;
+      const splitMs =
+        prev.status === 'running' && prev.anchorTimestamp !== null
+          ? prev.accumulatedMs + (now - prev.anchorTimestamp)
+          : prev.accumulatedMs;
+      if (splitMs === 0 && prev.status === 'idle') return prev;
+      const lastSplit = prev.laps.length > 0 ? prev.laps[0].splitMs : 0;
+      const nextIndex = prev.laps.length + 1;
+      const entry = {
+        id: `lap-${now}-${nextIndex}`,
+        index: nextIndex,
+        splitMs,
+        deltaMs: Math.max(0, splitMs - lastSplit),
+        timestamp: now,
+      };
+      fireFeedback('tap', settingsRef.current);
+      return { ...prev, laps: [entry, ...prev.laps] };
+    });
+  }, []);
+
+  const handleModeChange = useCallback((mode: TimerMode) => {
+    setNowMs(Date.now());
+    setTimer((prev) => {
+      if (prev.config.mode === mode) return prev;
+      return {
+        ...prev,
+        config: { ...prev.config, mode },
+        status: 'idle',
+        anchorTimestamp: null,
+        accumulatedMs: 0,
+        lastIntervalCueIndex: 0,
+        laps: [],
+      };
+    });
+  }, []);
+
+  const handleUpdateTimerConfig = useCallback((patch: Partial<TimerConfig>) => {
+    setNowMs(Date.now());
+    setTimer((prev) => ({
+      ...prev,
+      config: { ...prev.config, ...patch },
+      status: prev.status === 'completed' || prev.status === 'running' ? 'idle' : prev.status,
+      anchorTimestamp: prev.status === 'running' ? null : prev.anchorTimestamp,
+      accumulatedMs: prev.status === 'running' ? 0 : prev.accumulatedMs,
+      lastIntervalCueIndex: 0,
+    }));
+  }, []);
+
+  const handleClearLaps = useCallback(() => {
+    setTimer((prev) => ({ ...prev, laps: [] }));
+  }, []);
+
+  // History Handlers
+  const handleDeleteRecord = useCallback((id: string) => {
+    setRecords((prev) => prev.filter((r) => r.id !== id));
+  }, []);
+
+  const handleClearScopeRecords = useCallback(() => {
+    const isTally = activeTab === 'tally';
+    const matching = records.filter((r) =>
+      isTally ? r.kind === 'tally' : r.kind === 'countdown' || r.kind === 'stopwatch'
+    );
+    if (matching.length === 0) return;
+    const backup = records;
+    setRecords((prev) =>
+      prev.filter((r) =>
+        isTally ? r.kind !== 'tally' : r.kind === 'tally'
+      )
+    );
+    showToast(isTally ? 'Tally history cleared' : 'Timer history cleared', () =>
+      setRecords(backup)
+    );
+  }, [activeTab, records, showToast]);
+
+  // Desktop keyboard shortcuts + volume button / native APK bridge for Tally
+  useEffect(() => {
+    const isBlockedByOverlayOrInput = (target: EventTarget | null) => {
+      if (historyOpen) return true;
+      if (document.querySelector('[role="dialog"]')) return true;
+      const el = target as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (historyOpen) {
+        if (e.key === 'Escape') setHistoryOpen(false);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isBlockedByOverlayOrInput(e.target)) return;
+
+      if (activeTab === 'tally') {
+        if (
+          e.code === 'Space' ||
+          e.key === '+' ||
+          e.key === '=' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'AudioVolumeUp' ||
+          e.key === 'VolumeUp'
+        ) {
+          e.preventDefault();
+          handleIncrement();
+        } else if (
+          e.key === '-' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'AudioVolumeDown' ||
+          e.key === 'VolumeDown'
+        ) {
+          e.preventDefault();
+          handleDecrement();
+        } else if (e.key === 'r' || e.key === 'R') {
+          handleResetTally();
+        }
+      } else {
+        if (e.code === 'Space') {
+          e.preventDefault();
+          handleStartPause();
+        } else if ((e.key === 'l' || e.key === 'L') && timer.config.mode === 'stopwatch') {
+          e.preventDefault();
+          handleLap();
+        } else if ((e.key === 'r' || e.key === 'R') && timer.status !== 'running') {
+          e.preventDefault();
+          handleResetTimer();
+        }
+      }
+    };
+
+    // Native Android APK (Capacitor/TWA) bridge: dispatchEvent(new CustomEvent('tpt:volume-tally', { detail: { direction: 'up' | 'down' } }))
+    const onVolumeBridge = (e: Event) => {
+      if (activeTab !== 'tally') return;
+      if (isBlockedByOverlayOrInput(document.activeElement)) return;
+      const detail = (e as CustomEvent<{ direction?: 'up' | 'down' }>).detail;
+      if (detail?.direction === 'up') {
+        handleIncrement();
+      } else if (detail?.direction === 'down') {
+        handleDecrement();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('tpt:volume-tally', onVolumeBridge);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('tpt:volume-tally', onVolumeBridge);
+    };
+  }, [
+    activeTab,
+    historyOpen,
+    timer.config.mode,
+    timer.status,
+    handleIncrement,
+    handleDecrement,
+    handleResetTally,
+    handleStartPause,
+    handleLap,
+    handleResetTimer,
+  ]);
+
+  const finishOnboarding = useCallback(() => {
+    setTourStep(null);
+    try {
+      localStorage.setItem(ONBOARDING_KEY, '1');
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleNavSwitch = useCallback(
+    (tab: AppTab) => {
+      setActiveTab(tab);
+      if (tourStep === 1 && tab === 'timer') {
+        setTourStep(2);
+      } else if (tourStep === 2 && tab === 'tally') {
+        finishOnboarding();
+      }
+    },
+    [tourStep, finishOnboarding]
+  );
+
+  return (
+    <div className="min-h-[100dvh] bg-canvas text-ink flex flex-col pt-safe pb-safe overflow-x-clip">
+      <div className="w-full max-w-[460px] landscape:max-w-[820px] md:max-w-[680px] lg:max-w-[780px] mx-auto flex-1 flex flex-col px-safe pt-3 sm:pt-5 pb-4 sm:pb-6">
+        {/* Top Header: clean text "Tally + Timer" + 3 circular icon buttons */}
+        <header className="flex items-center justify-between gap-2 mb-1.5 sm:mb-2 shrink-0">
+          <nav
+            ref={navSwitcherRef}
+            aria-label="Switch page"
+            className={`relative flex items-center text-[17px] min-[380px]:text-[19px] sm:text-[21px] tracking-tight leading-none select-none rounded-2xl transition-all shrink-0 ${
+              tourStep !== null
+                ? 'z-[55] bg-surface px-3 py-2 -mx-3 -my-2 ring-2 ring-accent shadow-2xl'
+                : ''
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => handleNavSwitch('tally')}
+              className={`cursor-pointer whitespace-nowrap transition-colors ${
+                activeTab === 'tally'
+                  ? 'font-bold text-ink'
+                  : 'font-normal text-ink-muted hover:text-ink'
+              }`}
+            >
+              Tally
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-1 sm:mx-1.5 font-bold text-accent"
+            >
+              +
+            </span>
+            <button
+              type="button"
+              onClick={() => handleNavSwitch('timer')}
+              className={`cursor-pointer whitespace-nowrap transition-colors ${
+                activeTab === 'timer'
+                  ? 'font-bold text-ink'
+                  : 'font-normal text-ink-muted hover:text-ink'
+              }`}
+            >
+              Timer
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((prev) => ({
+                  ...prev,
+                  theme: isDark ? 'light' : 'dark',
+                }))
+              }
+              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={isDark ? 'Light mode' : 'Dark mode'}
+              className="tap-press tpt-float w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-ink cursor-pointer"
+            >
+              {isDark ? (
+                <Sun className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px]" />
+              ) : (
+                <Moon className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px] fill-current" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((prev) => ({
+                  ...prev,
+                  focusMode: !prev.focusMode,
+                }))
+              }
+              aria-label={settings.focusMode ? 'Show controls' : 'Hide extra controls'}
+              title={settings.focusMode ? 'Show controls' : 'Focus mode'}
+              className={`tap-press tpt-float w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                settings.focusMode ? 'text-accent' : 'text-ink'
+              }`}
+            >
+              {settings.focusMode ? (
+                <EyeOff className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px]" />
+              ) : (
+                <Eye className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px]" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              aria-label="Open saved history"
+              title="History"
+              className="tap-press tpt-float w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-ink cursor-pointer"
+            >
+              <History className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px]" />
+            </button>
+          </div>
+        </header>
+
+        {/* Strictly 2 Pages: Tally Counter OR Timer */}
+        {activeTab === 'tally' ? (
+          <TallyPage
+            tally={tally}
+            elapsedMs={tallyElapsedMs}
+            focusMode={settings.focusMode}
+            onIncrement={handleIncrement}
+            onDecrement={handleDecrement}
+            onReset={handleResetTally}
+            onSave={handleSaveTally}
+            onStepChange={handleStepChange}
+            onGoalChange={handleGoalChange}
+          />
+        ) : (
+          <TimerPage
+            timer={timer}
+            elapsedMs={elapsedMs}
+            settings={settings}
+            focusMode={settings.focusMode}
+            flashToken={flashToken}
+            flashLabel={flashLabel}
+            onModeChange={handleModeChange}
+            onStartPause={handleStartPause}
+            onReset={handleResetTimer}
+            onSave={handleSaveTimer}
+            onLap={handleLap}
+            onClearLaps={handleClearLaps}
+            onUpdateConfig={handleUpdateTimerConfig}
+            onToggleSound={() =>
+              setSettings((prev) => ({ ...prev, soundEnabled: !prev.soundEnabled }))
+            }
+            onToggleMilliseconds={() =>
+              setSettings((prev) => ({
+                ...prev,
+                showMilliseconds: !prev.showMilliseconds,
+              }))
+            }
+          />
+        )}
+      </div>
+
+      {/* Scoped History Sheet Drawer: Tally-only on Tally page, Timer-only on Timer page */}
+      {historyOpen && (
+        <HistorySheet
+          scope={activeTab}
+          records={records}
+          onClose={() => setHistoryOpen(false)}
+          onDelete={handleDeleteRecord}
+          onClearScope={handleClearScopeRecords}
+        />
+      )}
+
+      {/* First-Launch Interactive Navigation Tutorial */}
+      {tourStep !== null && (
+        <OnboardingTour
+          step={tourStep}
+          targetRef={navSwitcherRef}
+          onNext={() => {
+            setActiveTab('timer');
+            setTourStep(2);
+          }}
+          onFinish={finishOnboarding}
+        />
+      )}
+
+      {/* Dismissible PWA Install Banner (Android / Chromium only) */}
+      {isInstallable &&
+        !isInstalled &&
+        !installBannerDismissed &&
+        !historyOpen &&
+        tourStep === null &&
+        !undoToast && (
+          <div className="fixed left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 bottom-[176px] sm:bottom-6 [@media(max-height:500px)]:top-3 [@media(max-height:500px)]:bottom-auto z-40 sm:min-w-[300px] sm:max-w-sm">
+            <PWAInstallButton
+              variant="banner"
+              onDismiss={() => setInstallBannerDismissed(true)}
+            />
+          </div>
+        )}
+
+      {/* Theme-matched Toast with Draining Progress Bar */}
+      {undoToast && (
+        <div
+          key={undoToast.id}
+          role="status"
+          aria-live="polite"
+          className="fixed left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 bottom-[176px] sm:bottom-6 [@media(max-height:500px)]:top-3 [@media(max-height:500px)]:bottom-auto z-50 sm:min-w-[290px] sm:max-w-sm tpt-float rounded-2xl overflow-hidden shadow-xl"
+        >
+          <div className="px-4 py-3 flex items-center justify-between gap-3">
+            <span className="text-sm font-medium text-ink truncate">
+              {undoToast.message}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {undoToast.onUndo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    undoToast.onUndo?.();
+                    setUndoToast(null);
+                  }}
+                  className="h-8 px-2.5 rounded-xl bg-accent-soft text-accent hover:opacity-85 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span>Undo</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setUndoToast(null)}
+                aria-label="Dismiss"
+                className="w-8 h-8 flex items-center justify-center rounded-xl text-ink-muted hover:text-ink hover:bg-surface-subtle cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Draining progress bar */}
+          <div className="h-[3px] w-full bg-surface-subtle overflow-hidden">
+            <div
+              className="h-full w-full bg-accent animate-toast-drain"
+              style={{ animationDuration: `${undoToast.durationMs}ms` }}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

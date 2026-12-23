@@ -1,0 +1,6 @@
+{
+  "name": "Tally Plus Timer",
+  "description": "Precision dual tally counter and multi-mode interval countdown/stopwatch timer with customizable presets, sound and haptic alerts, and persistent local state.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
