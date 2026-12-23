@@ -36,7 +36,7 @@ export function ThemePopover({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[320px] bg-surface border border-hairline rounded-3xl p-4 shadow-2xl space-y-4 sm:mr-2 md:mr-[max(1rem,calc((100vw-680px)/2))] lg:mr-[max(1rem,calc((100vw-780px)/2))]"
+        className="w-full max-w-[336px] bg-surface border border-hairline rounded-3xl p-4 sm:p-5 shadow-2xl space-y-4 sm:mr-2 md:mr-[max(1rem,calc((100vw-680px)/2))] lg:mr-[max(1rem,calc((100vw-780px)/2))]"
       >
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-bold text-ink">Theme & colors</h2>
@@ -79,43 +79,91 @@ export function ThemePopover({
           </button>
         </div>
 
-        {/* Color palette grid */}
+        {/* Mini-app UI Preview Palette Grid */}
         <div className="pt-3 border-t border-hairline space-y-2.5">
           <div className="text-[11px] font-medium text-ink-muted uppercase tracking-wider">
             Color palette
           </div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-3 gap-2.5">
             {COLOR_PALETTES.map((option) => {
               const active = option.id === palette;
-              const swatchAccent = isDark ? option.darkAccent : option.lightAccent;
-              const swatchCanvas = isDark ? option.darkCanvas : option.lightCanvas;
+              const accent = isDark ? option.darkAccent : option.lightAccent;
+              const canvas = isDark ? option.darkCanvas : option.lightCanvas;
+              const surface = isDark ? option.darkSurface : option.lightSurface;
+              const subtle = isDark ? option.darkSubtle : option.lightSubtle;
+              const lineMuted = isDark
+                ? 'rgba(255,255,255,0.22)'
+                : 'rgba(15,23,42,0.16)';
+
               return (
                 <button
                   key={option.id}
                   type="button"
                   onClick={() => onChangePalette(option.id)}
                   aria-pressed={active}
-                  className={`tap-press rounded-2xl py-2.5 px-2 flex flex-col items-center gap-1.5 border cursor-pointer transition-all ${
+                  className={`tap-press relative rounded-2xl p-2 flex flex-col items-center gap-2 border transition-all cursor-pointer ${
                     active
-                      ? 'bg-accent-soft border-accent/50 text-ink'
-                      : 'bg-surface-subtle/60 border-transparent text-ink-muted hover:text-ink hover:bg-surface-subtle'
+                      ? 'bg-accent-soft/80 border-accent/60 text-ink shadow-xs'
+                      : 'bg-surface-subtle/50 border-hairline text-ink-muted hover:text-ink hover:bg-surface-subtle'
                   }`}
                 >
-                  <span
-                    className="relative w-8 h-8 rounded-full flex items-center justify-center border border-black/10 dark:border-white/15 shadow-xs"
-                    style={{
-                      background: `linear-gradient(135deg, ${swatchAccent} 60%, ${swatchCanvas} 60%)`,
-                    }}
+                  {/* Floating active check badge */}
+                  {active && (
+                    <span
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center text-white shadow-sm ring-2 ring-surface"
+                      style={{ backgroundColor: accent }}
+                    >
+                      <Check className="w-3 h-3" strokeWidth={3} aria-hidden="true" />
+                    </span>
+                  )}
+
+                  {/* Miniature Tally + Timer interface preview */}
+                  <div
+                    className="w-full h-[52px] rounded-xl p-1.5 flex flex-col justify-between border border-black/8 dark:border-white/10 shadow-inner"
+                    style={{ backgroundColor: canvas }}
+                    aria-hidden="true"
                   >
-                    {active && (
-                      <Check
-                        className="w-3.5 h-3.5 text-white drop-shadow-xs -translate-x-[3px] -translate-y-[3px]"
-                        strokeWidth={3}
-                        aria-hidden="true"
+                    {/* Mini top bar */}
+                    <div className="flex items-center justify-between px-0.5">
+                      <span
+                        className="h-1.5 w-6 rounded-full"
+                        style={{ backgroundColor: lineMuted }}
                       />
-                    )}
-                  </span>
-                  <span className="text-[11px] font-semibold leading-none">
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: subtle }}
+                      />
+                    </div>
+
+                    {/* Mini progress / numeral accent */}
+                    <div className="px-0.5 space-y-1">
+                      <div
+                        className="h-1 w-full rounded-full overflow-hidden"
+                        style={{ backgroundColor: subtle }}
+                      >
+                        <div
+                          className="h-full w-2/3 rounded-full"
+                          style={{ backgroundColor: accent }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Mini bottom action row: subtle "-" + bold accent "+" */}
+                    <div className="grid grid-cols-[1fr_2fr] gap-1">
+                      <span
+                        className="h-3.5 rounded-[5px] border border-black/5 dark:border-white/5"
+                        style={{ backgroundColor: surface }}
+                      />
+                      <span
+                        className="h-3.5 rounded-[5px] flex items-center justify-center"
+                        style={{ backgroundColor: accent }}
+                      >
+                        <span className="w-1.5 h-[1.5px] rounded-full bg-white/95" />
+                      </span>
+                    </div>
+                  </div>
+
+                  <span className="text-[11px] font-semibold leading-none tracking-tight">
                     {option.label}
                   </span>
                 </button>

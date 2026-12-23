@@ -212,6 +212,78 @@ body {
   animation-fill-mode: forwards;
 }
 
+@keyframes splash-ring-draw {
+  from {
+    stroke-dashoffset: 252;
+    transform: rotate(-90deg);
+  }
+  to {
+    stroke-dashoffset: 0;
+    transform: rotate(-90deg);
+  }
+}
+
+@keyframes splash-plus-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.55) rotate(-18deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.08) rotate(2deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes splash-ticks-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes splash-word-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-splash-ring {
+  transform-origin: 50% 50%;
+  stroke-dasharray: 252;
+  stroke-dashoffset: 252;
+  animation: splash-ring-draw 560ms cubic-bezier(0.22, 1, 0.36, 1) 40ms forwards;
+}
+
+.animate-splash-ticks {
+  transform-origin: 50% 50%;
+  opacity: 0;
+  animation: splash-ticks-in 420ms ease-out 180ms forwards;
+}
+
+.animate-splash-plus {
+  transform-origin: 50% 50%;
+  opacity: 0;
+  animation: splash-plus-pop 440ms cubic-bezier(0.16, 1, 0.3, 1) 260ms forwards;
+}
+
+.animate-splash-word {
+  opacity: 0;
+  animation: splash-word-in 380ms cubic-bezier(0.16, 1, 0.3, 1) 360ms forwards;
+}
+
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }

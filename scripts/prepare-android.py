@@ -205,7 +205,7 @@ def patch_styles() -> None:
     root = ET.fromstring(xml_text)
 
     tools_ns = "{http://schemas.android.com/tools}"
-    desired_items = [
+    desired_items_base = [
         ("android:windowBackground", "#F8F9FB", None),
         ("android:statusBarColor", "#F8F9FB", None),
         ("android:navigationBarColor", "#F8F9FB", None),
@@ -213,12 +213,22 @@ def patch_styles() -> None:
         ("android:windowLightNavigationBar", "true", "27"),
         ("android:windowOptOutEdgeToEdgeEnforcement", "true", "35"),
     ]
+    desired_items_launch = desired_items_base + [
+        ("windowSplashScreenBackground", "#F8F9FB", None),
+        ("windowSplashScreenAnimatedIcon", "@drawable/ic_splash_logo", None),
+        ("postSplashScreenTheme", "@style/AppTheme.NoActionBar", None),
+    ]
 
     for style in root.findall("style"):
         name = style.get("name", "")
-        if name in ("AppTheme.NoActionBar", "AppTheme.NoActionBarLaunch"):
+        items_to_set = None
+        if name == "AppTheme.NoActionBar":
+            items_to_set = desired_items_base
+        elif name == "AppTheme.NoActionBarLaunch":
+            items_to_set = desired_items_launch
+        if items_to_set:
             existing = {item.get("name"): item for item in style.findall("item")}
-            for item_name, value, target_api in desired_items:
+            for item_name, value, target_api in items_to_set:
                 if item_name in existing:
                     el = existing[item_name]
                     el.text = value
@@ -319,9 +329,43 @@ def patch_strings() -> None:
         print("Updated strings.xml app_name to Tally + Timer")
 
 
+def update_splash_assets() -> None:
+    """Replace Capacitor's default blue X splash with a clean #F8F9FB + circular Tally + Timer logo."""
+    base_img = Image.open(ROOT / "public" / "pwa-512x512.png").convert("RGBA")
+    bg_color = (248, 249, 251, 255)  # #F8F9FB
+
+    # Safe-zone Android 12+ splash icon (432x432 transparent canvas, 224px centered circle = 52% diameter)
+    splash_icon_size = 432
+    mark_size = 224
+    splash_icon = Image.new("RGBA", (splash_icon_size, splash_icon_size), (0, 0, 0, 0))
+    round_mark = make_round_icon(base_img, mark_size)
+    offset = (splash_icon_size - mark_size) // 2
+    splash_icon.paste(round_mark, (offset, offset), round_mark)
+    drawable_dir = ANDROID_RES / "drawable"
+    drawable_dir.mkdir(parents=True, exist_ok=True)
+    splash_icon.save(drawable_dir / "ic_splash_logo.png")
+
+    # Overwrite every existing Capacitor splash.png (portrait, landscape, and default)
+    splash_files = list(ANDROID_RES.rglob("splash.png"))
+    for sp in splash_files:
+        try:
+            with Image.open(sp) as old_img:
+                w, h = old_img.size
+        except Exception:
+            w, h = 1080, 1920
+        canvas = Image.new("RGBA", (w, h), bg_color)
+        emblem_size = max(72, int(min(w, h) * 0.24))
+        emblem = make_round_icon(base_img, emblem_size)
+        canvas.paste(emblem, ((w - emblem_size) // 2, (h - emblem_size) // 2), emblem)
+        canvas.convert("RGB").save(sp)
+
+    print(f"Replaced {len(splash_files)} splash.png drawables and created ic_splash_logo.png")
+
+
 if __name__ == "__main__":
     patch_main_activity()
     patch_manifest()
     patch_styles()
     patch_strings()
     update_icons()
+    update_splash_assets()

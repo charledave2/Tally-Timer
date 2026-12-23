@@ -33,6 +33,7 @@ import { HistorySheet } from './components/HistorySheet';
 import { OnboardingTour } from './components/OnboardingTour';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ThemePopover } from './components/ThemePopover';
+import { SplashScreen } from './components/SplashScreen';
 
 const ONBOARDING_KEY = 'tpt_onboarding_done_v1';
 
@@ -45,6 +46,7 @@ export default function App() {
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [showSplash, setShowSplash] = useState(true);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
   const { isInstallable, isInstalled } = usePWAInstall();
   const [tourStep, setTourStep] = useState<1 | 2 | null>(() => {
@@ -813,7 +815,7 @@ export default function App() {
       )}
 
       {/* First-Launch Interactive Navigation Tutorial */}
-      {tourStep !== null && (
+      {!showSplash && tourStep !== null && (
         <OnboardingTour
           step={tourStep}
           targetRef={navSwitcherRef}
@@ -824,6 +826,9 @@ export default function App() {
           onFinish={finishOnboarding}
         />
       )}
+
+      {/* Branded Animated Splash Screen */}
+      {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
 
       {/* Dismissible PWA Install Banner (Android / Chromium only) */}
       {isInstallable &&
