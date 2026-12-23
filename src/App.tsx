@@ -3,6 +3,7 @@ import { Eye, EyeOff, History, Moon, Sun, Undo2, X } from 'lucide-react';
 import type {
   AppSettings,
   AppTab,
+  ColorPaletteId,
   SavedRecord,
   TallySavePayload,
   TallyState,
@@ -11,6 +12,7 @@ import type {
   TimerState,
   UndoPayload,
 } from './types/app';
+import { getPaletteById } from './constants/palettes';
 import {
   loadRecords,
   loadSettings,
@@ -30,6 +32,7 @@ import { TimerPage } from './components/TimerPage';
 import { HistorySheet } from './components/HistorySheet';
 import { OnboardingTour } from './components/OnboardingTour';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { ThemePopover } from './components/ThemePopover';
 
 const ONBOARDING_KEY = 'tpt_onboarding_done_v1';
 
@@ -41,6 +44,7 @@ export default function App() {
   const [records, setRecords] = useState<SavedRecord[]>(() => loadRecords());
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
   const { isInstallable, isInstalled } = usePWAInstall();
   const [tourStep, setTourStep] = useState<1 | 2 | null>(() => {
@@ -73,22 +77,25 @@ export default function App() {
   useEffect(() => saveTimerState(timer), [timer]);
   useEffect(() => saveRecords(records), [records]);
 
-  // Apply light/dark theme class to <html>
+  // Apply light/dark theme + color palette to <html> and Android system bars
   const isDark = settings.theme === 'dark';
+  const activePalette = getPaletteById(settings.palette);
 
   useEffect(() => {
+    const canvasColor = isDark ? activePalette.darkCanvas : activePalette.lightCanvas;
     document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.setAttribute('data-palette', activePalette.id);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', isDark ? '#0D1016' : '#F8F9FB');
+      meta.setAttribute('content', canvasColor);
     }
     const bridge = (
       window as unknown as {
-        TPTNative?: { setTheme?: (dark: boolean) => void };
+        TPTNative?: { setTheme?: (dark: boolean, hexColor?: string) => void };
       }
     ).TPTNative;
-    bridge?.setTheme?.(isDark);
-  }, [isDark]);
+    bridge?.setTheme?.(isDark, canvasColor);
+  }, [isDark, activePalette]);
 
   // Flash cue helper
   const triggerVisualFlash = useCallback((label?: string) => {
@@ -212,11 +219,11 @@ export default function App() {
   // Dynamic document title when timer is running
   useEffect(() => {
     if (timer.status !== 'running') {
-      document.title = 'Tally Plus Timer';
+      document.title = 'Tally + Timer';
       return;
     }
     const prefix = isCountdownOvertime ? '+' : '';
-    document.title = `${prefix}${formatClock(timerClockMs)} · Tally Plus Timer`;
+    document.title = `${prefix}${formatClock(timerClockMs)} · Tally + Timer`;
   }, [timer.status, timerClockMs, isCountdownOvertime]);
 
   // Tally Handlers
@@ -689,15 +696,13 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() =>
-                setSettings((prev) => ({
-                  ...prev,
-                  theme: isDark ? 'light' : 'dark',
-                }))
-              }
-              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={isDark ? 'Light mode' : 'Dark mode'}
-              className="tap-press tpt-float w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-ink cursor-pointer"
+              onClick={() => setThemeMenuOpen((prev) => !prev)}
+              aria-label="Theme and color palette"
+              aria-expanded={themeMenuOpen}
+              title="Theme & colors"
+              className={`tap-press tpt-float w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                themeMenuOpen ? 'text-accent' : 'text-ink'
+              }`}
             >
               {isDark ? (
                 <Sun className="w-[17px] h-[17px] sm:w-[18px] sm:h-[18px]" />
@@ -780,6 +785,21 @@ export default function App() {
           />
         )}
       </div>
+
+      {/* Theme & Color Palette Popover */}
+      {themeMenuOpen && (
+        <ThemePopover
+          isDark={isDark}
+          palette={settings.palette}
+          onChangeTheme={(mode) =>
+            setSettings((prev) => ({ ...prev, theme: mode }))
+          }
+          onChangePalette={(palette: ColorPaletteId) =>
+            setSettings((prev) => ({ ...prev, palette }))
+          }
+          onClose={() => setThemeMenuOpen(false)}
+        />
+      )}
 
       {/* Scoped History Sheet Drawer: Tally-only on Tally page, Timer-only on Timer page */}
       {historyOpen && (

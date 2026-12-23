@@ -20,7 +20,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Tally Plus Timer',
+          name: 'Tally + Timer',
           short_name: 'Tally+Timer',
           description:
             'Minimalist tally counter and countdown/stopwatch timer with saved history, custom alerts, and offline support.',

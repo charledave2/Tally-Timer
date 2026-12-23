@@ -1,6 +1,6 @@
 {
   "appId": "com.tallyplustimer.app",
-  "appName": "Tally Plus Timer",
+  "appName": "Tally + Timer",
   "webDir": "dist",
   "backgroundColor": "#F8F9FB",
   "android": {

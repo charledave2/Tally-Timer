@@ -6,10 +6,12 @@ const STORAGE_KEYS = {
   records: 'tpt_saved_records_v1',
   settings: 'tpt_settings_v2',
   themeBoot: 'tpt_theme_v1',
+  paletteBoot: 'tpt_palette_v1',
 } as const;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
+  palette: 'signal',
   soundEnabled: true,
   soundProfile: 'chime',
   volume: 0.75,
@@ -62,13 +64,18 @@ function safeWrite<T>(key: string, value: T): void {
 
 export function loadSettings(): AppSettings {
   const stored = safeRead<Partial<AppSettings>>(STORAGE_KEYS.settings, {});
-  return { ...DEFAULT_SETTINGS, ...stored };
+  const validPalettes = ['signal', 'cobalt', 'emerald', 'violet', 'rose', 'teal'];
+  const palette = validPalettes.includes(stored.palette as string)
+    ? stored.palette!
+    : DEFAULT_SETTINGS.palette;
+  return { ...DEFAULT_SETTINGS, ...stored, palette };
 }
 
 export function saveSettings(settings: AppSettings): void {
   safeWrite(STORAGE_KEYS.settings, settings);
   try {
     localStorage.setItem(STORAGE_KEYS.themeBoot, settings.theme);
+    localStorage.setItem(STORAGE_KEYS.paletteBoot, settings.palette);
   } catch {
     // ignore
   }

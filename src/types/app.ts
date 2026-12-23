@@ -2,6 +2,7 @@ export type TimerMode = 'countdown' | 'stopwatch';
 export type TimerStatus = 'idle' | 'running' | 'paused' | 'completed';
 export type SoundProfile = 'chime' | 'pulse' | 'bell' | 'click';
 export type ThemePreference = 'light' | 'dark' | 'system';
+export type ColorPaletteId = 'signal' | 'cobalt' | 'emerald' | 'violet' | 'rose' | 'teal';
 export type AppTab = 'tally' | 'timer';
 
 export interface TallyState {
@@ -61,6 +62,7 @@ export interface TallySavePayload {
 
 export interface AppSettings {
   theme: ThemePreference;
+  palette: ColorPaletteId;
   soundEnabled: boolean;
   soundProfile: SoundProfile;
   volume: number;

@@ -33,11 +33,12 @@ public class MainActivity extends BridgeActivity {
 
     private volatile boolean tallyVolumeActive = true;
     private volatile boolean currentIsDark = false;
+    private volatile int currentBgColor = LIGHT_BG;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        applySystemBars(currentIsDark);
+        applySystemBars(currentIsDark, currentBgColor);
         if (getBridge() != null && getBridge().getWebView() != null) {
             WebView webView = getBridge().getWebView();
             webView.addJavascriptInterface(new TPTBridge(), "TPTNative");
@@ -48,15 +49,14 @@ public class MainActivity extends BridgeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            applySystemBars(currentIsDark);
+            applySystemBars(currentIsDark, currentBgColor);
         }
     }
 
     @SuppressWarnings("deprecation")
-    private void applySystemBars(boolean isDark) {
+    private void applySystemBars(boolean isDark, int bgColor) {
         Window window = getWindow();
         if (window == null) return;
-        int bgColor = isDark ? DARK_BG : LIGHT_BG;
 
         WindowCompat.setDecorFitsSystemWindows(window, true);
         window.clearFlags(
@@ -125,9 +125,19 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void setTheme(boolean isDark) {
+        public void setTheme(boolean isDark, String hexColor) {
             currentIsDark = isDark;
-            runOnUiThread(() -> applySystemBars(isDark));
+            int parsed = isDark ? DARK_BG : LIGHT_BG;
+            if (hexColor != null && !hexColor.isEmpty()) {
+                try {
+                    parsed = Color.parseColor(hexColor);
+                } catch (IllegalArgumentException ignored) {
+                    parsed = isDark ? DARK_BG : LIGHT_BG;
+                }
+            }
+            currentBgColor = parsed;
+            final int targetColor = parsed;
+            runOnUiThread(() -> applySystemBars(isDark, targetColor));
         }
 
         @JavascriptInterface
@@ -286,8 +296,32 @@ def update_icons() -> None:
     print("Updated Android launcher and adaptive icons")
 
 
+def patch_strings() -> None:
+    strings_path = ANDROID_RES / "values" / "strings.xml"
+    if not strings_path.exists():
+        print("strings.xml not found, skipping app name patch")
+        return
+    tree = ET.parse(strings_path)
+    root = tree.getroot()
+    updated = False
+    for el in root.findall("string"):
+        if el.get("name") in ("app_name", "title_activity_main"):
+            el.text = "Tally + Timer"
+            updated = True
+    if updated:
+        ET.indent(tree, space="    ")
+        strings_path.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            + ET.tostring(root, encoding="unicode")
+            + "\n",
+            encoding="utf-8",
+        )
+        print("Updated strings.xml app_name to Tally + Timer")
+
+
 if __name__ == "__main__":
     patch_main_activity()
     patch_manifest()
     patch_styles()
+    patch_strings()
     update_icons()
