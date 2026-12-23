@@ -2,9 +2,17 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.0.0). Leave empty to only build artifact.'
+        required: false
+        default: 'v1.0.0'
+        type: string
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths:
       - 'src/**'
       - 'public/**'
@@ -14,6 +22,9 @@ on:
       - 'capacitor.config.json'
       - 'scripts/prepare-android.py'
       - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -33,6 +44,16 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('capacitor.config.json', 'scripts/prepare-android.py') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Use preinstalled Android SDK
         run: |
@@ -57,7 +78,7 @@ jobs:
           npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
 
-      - name: Apply Volume button bridge and launcher icons
+      - name: Apply Volume button bridge, status bar, haptics, splash, and icons
         run: |
           python3 -c "import PIL" 2>/dev/null || pip3 install --break-system-packages pillow
           python3 scripts/prepare-android.py
@@ -67,15 +88,46 @@ jobs:
         run: |
           chmod +x android/gradlew
           cd android
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon || (echo "Retrying Gradle build after brief wait..." && sleep 15 && ./gradlew assembleDebug --no-daemon)
 
       - name: Prepare APK artifact
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk Tally-Plus-Timer.apk
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Tally-Plus-Timer-APK
           path: Tally-Plus-Timer.apk
           retention-days: 30
+
+      - name: Determine release tag
+        id: release_meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ github.event.inputs.release_tag }}" ]]; then
+            echo "tag=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.release_meta.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: Tally + Timer ${{ steps.release_meta.outputs.tag }}
+          files: Tally-Plus-Timer.apk
+          generate_release_notes: true
+          make_latest: "true"
+          body: |
+            **Tally + Timer** Android APK (${{ steps.release_meta.outputs.tag }})
+
+            - Single tally counter with independent elapsed timer, goals, and searchable saved history
+            - Countdown & stopwatch timer with overtime tracking (`+MM:SS OT`) and stopwatch laps
+            - Hardware Volume Up / Down counting on the Tally screen with native haptic feedback
+            - 6 color palettes (Light & Dark mode) with adaptive status/navigation bars
+            - Custom app icon, branded launch splash animation, and offline PWA support
+
+            Download **`Tally-Plus-Timer.apk`** below and install it on your Android device.
