@@ -545,6 +545,16 @@ export default function App() {
     handleResetTimer,
   ]);
 
+  // Tell native Android APK shell whether Volume Up/Down should control the Tally counter
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { setVolumeMode?: (enabled: boolean) => void };
+      }
+    ).TPTNative;
+    bridge?.setVolumeMode?.(activeTab === 'tally' && !historyOpen);
+  }, [activeTab, historyOpen]);
+
   const finishOnboarding = useCallback(() => {
     setTourStep(null);
     try {
