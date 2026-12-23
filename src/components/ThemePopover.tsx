@@ -32,13 +32,13 @@ export function ThemePopover({
       aria-modal="true"
       aria-label="Theme and color palette"
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-start justify-center sm:justify-end bg-black/25 backdrop-blur-[1px] pt-16 sm:pt-20 px-4"
+      className="fixed inset-0 z-50 flex items-start justify-center sm:justify-end [@media(max-height:520px)]:items-center [@media(max-height:520px)]:justify-center bg-black/25 backdrop-blur-[1px] px-safe pt-[max(4rem,env(safe-area-inset-top,0px))] sm:pt-[max(5rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] [@media(max-height:520px)]:pt-[max(0.75rem,env(safe-area-inset-top,0px))] [@media(max-height:520px)]:pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[336px] bg-surface border border-hairline rounded-3xl p-4 sm:p-5 shadow-2xl space-y-4 sm:mr-2 md:mr-[max(1rem,calc((100vw-680px)/2))] lg:mr-[max(1rem,calc((100vw-780px)/2))]"
+        className="w-full max-w-[336px] [@media(max-height:520px)]:max-w-[600px] max-h-[calc(100dvh-1.5rem)] overflow-y-auto bg-surface border border-hairline rounded-3xl p-4 sm:p-5 [@media(max-height:520px)]:p-3.5 shadow-2xl space-y-4 [@media(max-height:520px)]:space-y-3 sm:mr-2 md:mr-[max(1rem,calc((100vw-680px)/2))] lg:mr-[max(1rem,calc((100vw-780px)/2))] [@media(max-height:520px)]:mr-0"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-bold text-ink">Theme & colors</h2>
           <button
             type="button"
@@ -55,7 +55,7 @@ export function ThemePopover({
           <button
             type="button"
             onClick={() => onChangeTheme('light')}
-            className={`tap-press h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+            className={`tap-press h-10 [@media(max-height:520px)]:h-9 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
               !isDark
                 ? 'bg-surface text-ink shadow-xs'
                 : 'text-ink-muted hover:text-ink'
@@ -68,7 +68,7 @@ export function ThemePopover({
           <button
             type="button"
             onClick={() => onChangeTheme('dark')}
-            className={`tap-press h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+            className={`tap-press h-10 [@media(max-height:520px)]:h-9 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
               isDark
                 ? 'bg-surface text-ink shadow-xs'
                 : 'text-ink-muted hover:text-ink'
@@ -80,11 +80,11 @@ export function ThemePopover({
         </div>
 
         {/* Mini-app UI Preview Palette Grid */}
-        <div className="pt-3 border-t border-hairline space-y-2.5">
+        <div className="pt-3 [@media(max-height:520px)]:pt-2.5 border-t border-hairline space-y-2.5 [@media(max-height:520px)]:space-y-2">
           <div className="text-[11px] font-medium text-ink-muted uppercase tracking-wider">
             Color palette
           </div>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-3 [@media(max-height:520px)]:grid-cols-6 gap-2.5 [@media(max-height:520px)]:gap-2">
             {COLOR_PALETTES.map((option) => {
               const active = option.id === palette;
               const accent = isDark ? option.darkAccent : option.lightAccent;
@@ -101,7 +101,7 @@ export function ThemePopover({
                   type="button"
                   onClick={() => onChangePalette(option.id)}
                   aria-pressed={active}
-                  className={`tap-press relative rounded-2xl p-2 flex flex-col items-center gap-2 border transition-all cursor-pointer ${
+                  className={`tap-press relative rounded-2xl p-2 [@media(max-height:520px)]:p-1.5 flex flex-col items-center gap-2 [@media(max-height:520px)]:gap-1.5 border transition-all cursor-pointer ${
                     active
                       ? 'bg-accent-soft/80 border-accent/60 text-ink shadow-xs'
                       : 'bg-surface-subtle/50 border-hairline text-ink-muted hover:text-ink hover:bg-surface-subtle'
@@ -119,18 +119,18 @@ export function ThemePopover({
 
                   {/* Miniature Tally + Timer interface preview */}
                   <div
-                    className="w-full h-[52px] rounded-xl p-1.5 flex flex-col justify-between border border-black/8 dark:border-white/10 shadow-inner"
+                    className="w-full h-[52px] [@media(max-height:520px)]:h-[40px] rounded-xl p-1.5 [@media(max-height:520px)]:p-1 flex flex-col justify-between border border-black/8 dark:border-white/10 shadow-inner"
                     style={{ backgroundColor: canvas }}
                     aria-hidden="true"
                   >
                     {/* Mini top bar */}
                     <div className="flex items-center justify-between px-0.5">
                       <span
-                        className="h-1.5 w-6 rounded-full"
+                        className="h-1.5 [@media(max-height:520px)]:h-1 w-6 [@media(max-height:520px)]:w-5 rounded-full"
                         style={{ backgroundColor: lineMuted }}
                       />
                       <span
-                        className="w-2 h-2 rounded-full"
+                        className="w-2 h-2 [@media(max-height:520px)]:w-1.5 [@media(max-height:520px)]:h-1.5 rounded-full"
                         style={{ backgroundColor: subtle }}
                       />
                     </div>
@@ -151,11 +151,11 @@ export function ThemePopover({
                     {/* Mini bottom action row: subtle "-" + bold accent "+" */}
                     <div className="grid grid-cols-[1fr_2fr] gap-1">
                       <span
-                        className="h-3.5 rounded-[5px] border border-black/5 dark:border-white/5"
+                        className="h-3.5 [@media(max-height:520px)]:h-2.5 rounded-[5px] [@media(max-height:520px)]:rounded-[4px] border border-black/5 dark:border-white/5"
                         style={{ backgroundColor: surface }}
                       />
                       <span
-                        className="h-3.5 rounded-[5px] flex items-center justify-center"
+                        className="h-3.5 [@media(max-height:520px)]:h-2.5 rounded-[5px] [@media(max-height:520px)]:rounded-[4px] flex items-center justify-center"
                         style={{ backgroundColor: accent }}
                       >
                         <span className="w-1.5 h-[1.5px] rounded-full bg-white/95" />
@@ -163,7 +163,7 @@ export function ThemePopover({
                     </div>
                   </div>
 
-                  <span className="text-[11px] font-semibold leading-none tracking-tight">
+                  <span className="text-[11px] [@media(max-height:520px)]:text-[10px] font-semibold leading-none tracking-tight">
                     {option.label}
                   </span>
                 </button>
