@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Save,
   SlidersHorizontal,
+  Vibrate,
   X,
 } from 'lucide-react';
 import type {
@@ -35,6 +36,8 @@ interface TimerPageProps {
   onClearLaps: () => void;
   onUpdateConfig: (patch: Partial<TimerConfig>) => void;
   onToggleSound: () => void;
+  onToggleHaptics: () => void;
+  onCycleAlertCue: () => void;
   onToggleMilliseconds: () => void;
   floatingActive: boolean;
   onToggleFloating: () => void;
@@ -91,6 +94,8 @@ export function TimerPage({
   onClearLaps,
   onUpdateConfig,
   onToggleSound,
+  onToggleHaptics,
+  onCycleAlertCue,
   onToggleMilliseconds,
   floatingActive,
   onToggleFloating,
@@ -429,17 +434,27 @@ export function TimerPage({
             ) : (
               <button
                 type="button"
-                onClick={onToggleSound}
-                aria-label={settings.soundEnabled ? 'Mute sound alerts' : 'Unmute sound alerts'}
+                onClick={onCycleAlertCue}
+                aria-label="Cycle alert cue mode"
                 className="tap-press tpt-float h-[76px] sm:h-[92px] landscape:h-[88px] rounded-[24px] sm:rounded-[26px] flex flex-col items-center justify-center gap-1 text-ink cursor-pointer"
               >
-                {settings.soundEnabled ? (
+                {settings.soundEnabled && settings.hapticsEnabled ? (
+                  <Bell className="w-5 h-5 sm:w-6 sm:h-6 text-accent" />
+                ) : settings.soundEnabled ? (
                   <Bell className="w-5 h-5 sm:w-6 sm:h-6" />
+                ) : settings.hapticsEnabled ? (
+                  <Vibrate className="w-5 h-5 sm:w-6 sm:h-6 text-accent" />
                 ) : (
-                  <BellOff className="w-5 h-5 sm:w-6 sm:h-6 text-accent" />
+                  <BellOff className="w-5 h-5 sm:w-6 sm:h-6 text-ink-muted" />
                 )}
                 <span className="text-[11px] sm:text-xs font-medium text-ink-muted">
-                  {settings.soundEnabled ? 'Sound' : 'Muted'}
+                  {settings.soundEnabled && settings.hapticsEnabled
+                    ? 'Sound+Vib'
+                    : settings.soundEnabled
+                    ? 'Sound'
+                    : settings.hapticsEnabled
+                    ? 'Vibrate'
+                    : 'Silent'}
                 </span>
               </button>
             )}
@@ -611,6 +626,25 @@ export function TimerPage({
                 <span
                   className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
                     settings.soundEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-ink">Vibration alerts</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.hapticsEnabled}
+                onClick={onToggleHaptics}
+                className={`relative w-12 h-7 rounded-full transition-colors cursor-pointer ${
+                  settings.hapticsEnabled ? 'bg-accent' : 'bg-surface-subtle'
+                }`}
+              >
+                <span
+                  className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                    settings.hapticsEnabled ? 'translate-x-5' : 'translate-x-0'
                   }`}
                 />
               </button>

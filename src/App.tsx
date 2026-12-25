@@ -151,10 +151,12 @@ export default function App() {
               }
             ).TPTNative;
             const hasNativeService = typeof bridge?.startFloatingTimer === 'function';
-            // In native APK, FloatingTimerService plays the loud USAGE_ALARM loop & vibration
-            if (!hasNativeService) {
-              fireFeedback('complete', activeSettings);
+            // In native APK, FloatingTimerService is the single authoritative trigger for
+            // the loud USAGE_ALARM sound, vibration, notification, and blinking overlay.
+            if (hasNativeService) {
+              return prev;
             }
+            fireFeedback('complete', activeSettings);
             triggerVisualFlash('Overtime');
             return {
               ...prev,
@@ -344,6 +346,10 @@ export default function App() {
     setTimer((prev) => {
       if (prev.status === 'running' && prev.anchorTimestamp !== null) {
         const banked = prev.accumulatedMs + (now - prev.anchorTimestamp);
+        const bridge = (
+          window as unknown as { TPTNative?: { dismissTimerAlarm?: () => void } }
+        ).TPTNative;
+        bridge?.dismissTimerAlarm?.();
         fireFeedback('tap', settingsRef.current);
         return {
           ...prev,
@@ -1105,6 +1111,20 @@ export default function App() {
             onUpdateConfig={handleUpdateTimerConfig}
             onToggleSound={() =>
               setSettings((prev) => ({ ...prev, soundEnabled: !prev.soundEnabled }))
+            }
+            onToggleHaptics={() =>
+              setSettings((prev) => ({ ...prev, hapticsEnabled: !prev.hapticsEnabled }))
+            }
+            onCycleAlertCue={() =>
+              setSettings((prev) => {
+                if (prev.soundEnabled && prev.hapticsEnabled) {
+                  return { ...prev, soundEnabled: false, hapticsEnabled: true };
+                }
+                if (!prev.soundEnabled && prev.hapticsEnabled) {
+                  return { ...prev, soundEnabled: false, hapticsEnabled: false };
+                }
+                return { ...prev, soundEnabled: true, hapticsEnabled: true };
+              })
             }
             onToggleMilliseconds={() =>
               setSettings((prev) => ({
