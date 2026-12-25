@@ -77,7 +77,7 @@ public class MainActivity extends BridgeActivity {
             boolean granted = hasOverlayPermission();
             emitJsEvent(
                 "tpt:overlay-permission-changed",
-                "{\"granted\":" + granted + "}"
+                "{\\\"granted\\\":" + granted + "}"
             );
             if (granted && pendingOverlayJson != null) {
                 String stateJson = pendingOverlayJson;
