@@ -7,8 +7,8 @@ import {
   PictureInPicture2,
   Play,
   RotateCcw,
-  Save,
   SlidersHorizontal,
+  Square,
   Vibrate,
   X,
 } from 'lucide-react';
@@ -375,48 +375,29 @@ export function TimerPage({
           )}
 
           {!focusMode && (
-            <div
-              className={`grid gap-2 sm:gap-3 ${
-                isOvertime ? 'grid-cols-3' : 'grid-cols-2'
+            <button
+              type="button"
+              onClick={onReset}
+              disabled={elapsedMs === 0 && status === 'idle'}
+              aria-label={isOvertime ? 'Stop timer and save to history' : 'Reset timer and save to history'}
+              className={`tap-press tpt-float w-full h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors ${
+                isOvertime
+                  ? 'text-red-600 dark:text-red-400 ring-1 ring-red-500/35 bg-red-500/10'
+                  : 'text-ink'
               }`}
             >
-              <button
-                type="button"
-                onClick={onReset}
-                disabled={elapsedMs === 0 && status === 'idle'}
-                className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium text-ink disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <RotateCcw className="w-[16px] h-[16px] sm:w-[17px] sm:h-[17px] text-ink-muted shrink-0" />
-                <span>Reset</span>
-              </button>
-
-              {isOvertime && (
-                <button
-                  type="button"
-                  onClick={onRestart}
-                  className="tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium text-ink cursor-pointer"
-                >
-                  <Play className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-ink-muted fill-current shrink-0" />
-                  <span>Restart</span>
-                </button>
+              {isOvertime ? (
+                <>
+                  <Square className="w-[14px] h-[14px] sm:w-[15px] sm:h-[15px] fill-current shrink-0" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <RotateCcw className="w-[16px] h-[16px] sm:w-[17px] sm:h-[17px] text-ink-muted shrink-0" />
+                  <span>Reset</span>
+                </>
               )}
-
-              <button
-                type="button"
-                onClick={onSave}
-                disabled={elapsedMs === 0 && status === 'idle'}
-                className={`tap-press tpt-float h-[48px] sm:h-[52px] rounded-2xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
-                  isOvertime ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-ink'
-                }`}
-              >
-                <Save
-                  className={`w-[16px] h-[16px] sm:w-[17px] sm:h-[17px] shrink-0 ${
-                    isOvertime ? 'text-red-500' : 'text-accent'
-                  }`}
-                />
-                <span>Save</span>
-              </button>
-            </div>
+            </button>
           )}
 
           <div className="grid grid-cols-[88px_1fr] min-[380px]:grid-cols-[106px_1fr] sm:grid-cols-[124px_1fr] gap-2.5 sm:gap-3">

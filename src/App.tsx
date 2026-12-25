@@ -67,9 +67,12 @@ export default function App() {
   const toastTimeoutRef = useRef<number | null>(null);
   const settingsRef = useRef(settings);
   const tallyRef = useRef(tally);
+  const timerRef = useRef(timer);
+  const timerSessionIdRef = useRef<string>('');
 
   settingsRef.current = settings;
   tallyRef.current = tally;
+  timerRef.current = timer;
 
   // Keep screen awake automatically while timer is running
   useWakeLock(timer.status === 'running');
@@ -337,6 +340,28 @@ export default function App() {
     setTally((prev) => ({ ...prev, goal }));
   }, []);
 
+  // Shared deduped Timer History writer (prevents duplicate entries across 00:00, Reset/Stop, and native queue)
+  const commitTimerRecord = useCallback((record: SavedRecord) => {
+    if (!record.durationMs || record.durationMs <= 0) return;
+    setRecords((prev) => {
+      const idx = prev.findIndex((r) => r.id === record.id);
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = { ...prev[idx], ...record };
+        return next;
+      }
+      return [record, ...prev].slice(0, 150);
+    });
+  }, []);
+
+  const formatTimerSavedToast = useCallback((record: SavedRecord, wasStopped = false) => {
+    const label = record.kind === 'countdown' ? 'timer' : 'stopwatch';
+    if (record.kind === 'countdown' && record.overtimeMs && record.overtimeMs > 0) {
+      return `Stopped & saved (+${formatClock(record.overtimeMs)} OT)`;
+    }
+    return `${wasStopped ? 'Stopped & saved' : 'Saved'} ${label}: ${formatClock(record.durationMs ?? 0)}`;
+  }, []);
+
   // Timer Handlers
   const handleStartPause = useCallback(() => {
     primeAudioContext();
@@ -360,6 +385,7 @@ export default function App() {
       }
 
       if (prev.status === 'completed') {
+        timerSessionIdRef.current = `tsess-${now}`;
         fireFeedback('tap', settingsRef.current);
         return {
           ...prev,
@@ -372,6 +398,9 @@ export default function App() {
         };
       }
 
+      if (!timerSessionIdRef.current || (prev.accumulatedMs === 0 && prev.status === 'idle')) {
+        timerSessionIdRef.current = `tsess-${now}`;
+      }
       fireFeedback('tap', settingsRef.current);
       return {
         ...prev,
@@ -392,6 +421,7 @@ export default function App() {
     dismissNativeAlarm();
     primeAudioContext();
     const now = Date.now();
+    timerSessionIdRef.current = `tsess-${now}`;
     setNowMs(now);
     fireFeedback('tap', settingsRef.current);
     setTimer((prev) => ({
@@ -407,21 +437,47 @@ export default function App() {
 
   const handleResetTimer = useCallback(() => {
     dismissNativeAlarm();
-    setNowMs(Date.now());
-    setTimer((prev) => {
-      if (prev.accumulatedMs === 0 && prev.status === 'idle') return prev;
-      fireFeedback('decrement', settingsRef.current);
-      return {
-        ...prev,
-        status: 'idle',
-        anchorTimestamp: null,
-        accumulatedMs: 0,
-        lastIntervalCueIndex: 0,
-        overtimeAlerted: false,
-        laps: [],
+    const now = Date.now();
+    const prev = timerRef.current;
+    const currentElapsed = getTimerElapsedMs(prev, now);
+    if (currentElapsed === 0 && prev.status === 'idle') return;
+
+    const isCountdown = prev.config.mode === 'countdown';
+    const isOvertime = isCountdown && currentElapsed >= prev.config.targetDurationMs;
+    const sessionId = timerSessionIdRef.current || `tsess-${now}`;
+
+    // Auto-save to Timer History whenever elapsed > 0 (normal countdown, overtime, or stopwatch)
+    if (currentElapsed > 0) {
+      const overtimeMs =
+        isCountdown && currentElapsed > prev.config.targetDurationMs
+          ? currentElapsed - prev.config.targetDurationMs
+          : 0;
+      const record: SavedRecord = {
+        id: sessionId,
+        kind: prev.config.mode,
+        timestamp: now,
+        durationMs: currentElapsed,
+        targetDurationMs: isCountdown ? prev.config.targetDurationMs : undefined,
+        overtimeMs: isCountdown ? overtimeMs : undefined,
+        lapCount: prev.config.mode === 'stopwatch' ? prev.laps.length : 0,
       };
-    });
-  }, [dismissNativeAlarm]);
+      commitTimerRecord(record);
+      showToast(formatTimerSavedToast(record, isOvertime));
+    }
+
+    timerSessionIdRef.current = '';
+    setNowMs(now);
+    fireFeedback('decrement', settingsRef.current);
+    setTimer((curr) => ({
+      ...curr,
+      status: 'idle',
+      anchorTimestamp: null,
+      accumulatedMs: 0,
+      lastIntervalCueIndex: 0,
+      overtimeAlerted: false,
+      laps: [],
+    }));
+  }, [dismissNativeAlarm, commitTimerRecord, showToast, formatTimerSavedToast]);
 
   const handleSaveTimer = useCallback(() => {
     dismissNativeAlarm();
@@ -682,6 +738,7 @@ export default function App() {
         accumulatedMs: timer.accumulatedMs,
         anchorTimestamp: timer.anchorTimestamp ?? 0,
         overtimeAlerted: Boolean(timer.overtimeAlerted),
+        sessionId: timerSessionIdRef.current || '',
         accentHex,
         isDark,
         soundEnabled: settings.soundEnabled,
@@ -697,6 +754,52 @@ export default function App() {
     ]
   );
 
+  // Drain any auto-saved timer sessions persisted by FloatingTimerService while app was backgrounded/closed
+  const flushNativePendingHistory = useCallback(() => {
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { drainPendingTimerHistory?: () => string };
+      }
+    ).TPTNative;
+    if (typeof bridge?.drainPendingTimerHistory !== 'function') return;
+    try {
+      const raw = bridge.drainPendingTimerHistory();
+      if (!raw) return;
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items) || items.length === 0) return;
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const durationMs = typeof item.durationMs === 'number' ? item.durationMs : 0;
+        if (durationMs <= 0) continue;
+        const kind: TimerMode = item.kind === 'stopwatch' ? 'stopwatch' : 'countdown';
+        const rec: SavedRecord = {
+          id: typeof item.id === 'string' && item.id ? item.id : `tsess-${Date.now()}`,
+          kind,
+          timestamp: typeof item.timestamp === 'number' ? item.timestamp : Date.now(),
+          durationMs,
+          targetDurationMs:
+            kind === 'countdown' && typeof item.targetDurationMs === 'number'
+              ? item.targetDurationMs
+              : undefined,
+          overtimeMs:
+            kind === 'countdown' && typeof item.overtimeMs === 'number'
+              ? item.overtimeMs
+              : undefined,
+          lapCount:
+            kind === 'stopwatch'
+              ? Math.max(
+                  typeof item.lapCount === 'number' ? item.lapCount : 0,
+                  timerRef.current.config.mode === 'stopwatch' ? timerRef.current.laps.length : 0
+                )
+              : 0,
+        };
+        commitTimerRecord(rec);
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }, [commitTimerRecord]);
+
   // Apply authoritative state snapshot received from FloatingTimerService
   const applyNativeSnapshot = useCallback(
     (
@@ -710,6 +813,16 @@ export default function App() {
         alarmTriggered?: boolean;
         soundEnabled?: boolean;
         hapticsEnabled?: boolean;
+        sessionId?: string;
+        savedSession?: {
+          id?: string;
+          kind?: TimerMode;
+          timestamp?: number;
+          durationMs?: number;
+          targetDurationMs?: number;
+          overtimeMs?: number;
+          lapCount?: number;
+        };
         updatedAt?: number;
       },
       isInitialHydration = false
@@ -755,6 +868,25 @@ export default function App() {
       setNowMs(now);
 
       if (detail.event === 'reset') {
+        // Flush any native pending queue first and enrich stopwatch session with React laps
+        const saved = detail.savedSession;
+        const currentLaps = timerRef.current.config.mode === 'stopwatch' ? timerRef.current.laps.length : 0;
+        flushNativePendingHistory();
+        if (saved && typeof saved.durationMs === 'number' && saved.durationMs > 0) {
+          const kind: TimerMode = saved.kind === 'stopwatch' ? 'stopwatch' : 'countdown';
+          const rec: SavedRecord = {
+            id: typeof saved.id === 'string' && saved.id ? saved.id : `tsess-${now}`,
+            kind,
+            timestamp: typeof saved.timestamp === 'number' ? saved.timestamp : now,
+            durationMs: saved.durationMs,
+            targetDurationMs: kind === 'countdown' ? saved.targetDurationMs : undefined,
+            overtimeMs: kind === 'countdown' ? saved.overtimeMs : undefined,
+            lapCount: kind === 'stopwatch' ? currentLaps : 0,
+          };
+          commitTimerRecord(rec);
+          showToast(formatTimerSavedToast(rec, Boolean(rec.overtimeMs && rec.overtimeMs > 0)));
+        }
+        timerSessionIdRef.current = '';
         setTimer((prev) => {
           lastNativeStateRef.current = `${prev.config.mode}|${prev.config.targetDurationMs}|idle|0|0|false`;
           return {
@@ -768,6 +900,14 @@ export default function App() {
           };
         });
         return;
+      }
+
+      if (typeof detail.sessionId === 'string' && detail.sessionId) {
+        timerSessionIdRef.current = detail.sessionId;
+      }
+
+      if (detail.event === 'resume' || detail.event === 'open_app') {
+        flushNativePendingHistory();
       }
 
       const deliveryLagMs =
@@ -820,11 +960,12 @@ export default function App() {
         };
       });
     },
-    [triggerVisualFlash]
+    [triggerVisualFlash, flushNativePendingHistory, commitTimerRecord, showToast, formatTimerSavedToast]
   );
 
   // Hydrate from authoritative FloatingTimerService on initial mount BEFORE any React sync runs
   useEffect(() => {
+    flushNativePendingHistory();
     const bridge = (
       window as unknown as {
         TPTNative?: { getNativeTimerState?: () => string };
@@ -844,7 +985,7 @@ export default function App() {
       }
     }
     nativeHydratedRef.current = true;
-  }, [applyNativeSnapshot]);
+  }, [applyNativeSnapshot, flushNativePendingHistory]);
 
   // Sync only appearance changes (theme/palette) without ever touching running timer state
   useEffect(() => {

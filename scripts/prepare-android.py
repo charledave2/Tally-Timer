@@ -368,6 +368,11 @@ public class MainActivity extends BridgeActivity {
             String state = FloatingTimerService.buildStateJson();
             return state != null ? state : "";
         }
+
+        @JavascriptInterface
+        public String drainPendingTimerHistory() {
+            return FloatingTimerService.drainPendingHistory(MainActivity.this);
+        }
     }
 
     @Override
@@ -407,6 +412,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -443,6 +449,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.core.app.NotificationCompat;
 import java.util.Locale;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class FloatingTimerService extends Service {
@@ -454,6 +461,8 @@ public class FloatingTimerService extends Service {
     public static final String ACTION_STOP = "com.tallyplustimer.app.action.STOP";
     public static final String EXTRA_STATE_JSON = "state_json";
 
+    private static final String PREFS_NAME = "tpt_native_timer_prefs";
+    private static final String KEY_PENDING_HISTORY = "pending_history_v1";
     private static final String CHANNEL_ONGOING_ID = "tpt_timer_ongoing_v1";
     private static final String CHANNEL_ALARM_ID = "tpt_timer_alarm_v1";
     private static final int NOTIF_ONGOING_ID = 1001;
@@ -463,6 +472,7 @@ public class FloatingTimerService extends Service {
     private static final int ALERT_RED_SOFT = Color.parseColor("#FCA5A5");
 
     private static final Object STATE_LOCK = new Object();
+    private static final Object HISTORY_LOCK = new Object();
     private static volatile boolean serviceRunning = false;
     private static volatile boolean overlayShowing = false;
     private static volatile String sMode = "countdown";
@@ -473,6 +483,7 @@ public class FloatingTimerService extends Service {
     private static volatile boolean sAlarmTriggered = false;
     private static volatile boolean sAlarmDismissed = false;
     private static volatile boolean sHasStartedOnce = false;
+    private static volatile String sSessionId = "";
     private static volatile int sAccentColor = DEFAULT_ACCENT;
     private static volatile boolean sIsDark = false;
     private static volatile boolean sSoundEnabled = true;
@@ -559,6 +570,7 @@ public class FloatingTimerService extends Service {
                 obj.put("alarmDismissed", sAlarmDismissed);
                 obj.put("soundEnabled", sSoundEnabled);
                 obj.put("hapticsEnabled", sHapticsEnabled);
+                obj.put("sessionId", sSessionId != null ? sSessionId : "");
                 obj.put("serviceRunning", serviceRunning);
                 obj.put("updatedAt", System.currentTimeMillis());
                 if (eventName != null && !eventName.isEmpty()) {
@@ -567,6 +579,58 @@ public class FloatingTimerService extends Service {
                 return obj.toString();
             } catch (Exception e) {
                 return null;
+            }
+        }
+    }
+
+    private static String ensureSessionIdLocked(long nowMs) {
+        if (sSessionId == null || sSessionId.isEmpty()) {
+            sSessionId = "tsess-" + nowMs;
+        }
+        return sSessionId;
+    }
+
+    public static void enqueuePendingHistory(Context context, JSONObject entry) {
+        if (context == null || entry == null) return;
+        synchronized (HISTORY_LOCK) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(KEY_PENDING_HISTORY, "[]");
+                JSONArray arr = new JSONArray(raw);
+                String entryId = entry.optString("id", "");
+                JSONArray next = new JSONArray();
+                boolean replaced = false;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null) continue;
+                    if (!entryId.isEmpty() && entryId.equals(item.optString("id", ""))) {
+                        next.put(entry);
+                        replaced = true;
+                    } else {
+                        next.put(item);
+                    }
+                }
+                if (!replaced) {
+                    next.put(entry);
+                }
+                prefs.edit().putString(KEY_PENDING_HISTORY, next.toString()).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static String drainPendingHistory(Context context) {
+        if (context == null) return "[]";
+        synchronized (HISTORY_LOCK) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(KEY_PENDING_HISTORY, "[]");
+                prefs.edit().putString(KEY_PENDING_HISTORY, "[]").apply();
+                return raw != null && !raw.isEmpty() ? raw : "[]";
+            } catch (Exception ignored) {
+                return "[]";
             }
         }
     }
@@ -804,6 +868,14 @@ public class FloatingTimerService extends Service {
                 sTargetDurationMs = newTarget;
                 sAccumulatedMs = effectiveAccum;
                 sAnchorElapsedRealtime = effectiveAnchor;
+                String incomingSessionId = obj.optString("sessionId", "");
+                if (!incomingSessionId.isEmpty()) {
+                    sSessionId = incomingSessionId;
+                } else if (wasReset) {
+                    sSessionId = "";
+                } else if (newRunning || effectiveAccum > 0L) {
+                    ensureSessionIdLocked(System.currentTimeMillis());
+                }
                 sHasStartedOnce = true;
             }
 
@@ -868,6 +940,7 @@ public class FloatingTimerService extends Service {
                 // Resumes smoothly from the exact paused timestamp (including overtime!)
                 sRunning = true;
                 sAnchorElapsedRealtime = nowElapsed;
+                ensureSessionIdLocked(System.currentTimeMillis());
                 nowRunning = true;
             }
             sHasStartedOnce = true;
@@ -892,14 +965,47 @@ public class FloatingTimerService extends Service {
     }
 
     private void resetTimerInternal() {
+        long nowWall = System.currentTimeMillis();
+        JSONObject savedEntry = null;
         synchronized (STATE_LOCK) {
+            long finalElapsed = getCurrentElapsedMsLocked();
+            String mode = sMode;
+            long target = sTargetDurationMs;
+            String sessionId = (sSessionId != null && !sSessionId.isEmpty())
+                ? sSessionId
+                : ("tsess-" + nowWall);
+
+            // Auto-save to Timer History whenever the timer actually ran (elapsed > 0ms)
+            if (finalElapsed > 0L) {
+                try {
+                    savedEntry = new JSONObject();
+                    savedEntry.put("id", sessionId);
+                    savedEntry.put("kind", mode);
+                    savedEntry.put("timestamp", nowWall);
+                    savedEntry.put("durationMs", finalElapsed);
+                    if ("countdown".equals(mode)) {
+                        savedEntry.put("targetDurationMs", target);
+                        savedEntry.put("overtimeMs", Math.max(0L, finalElapsed - target));
+                    }
+                    savedEntry.put("lapCount", 0);
+                } catch (Exception ignored) {
+                    savedEntry = null;
+                }
+            }
+
             sRunning = false;
             sAccumulatedMs = 0L;
             sAnchorElapsedRealtime = 0L;
             sAlarmTriggered = false;
             sAlarmDismissed = false;
+            sSessionId = "";
             sHasStartedOnce = true;
         }
+
+        if (savedEntry != null) {
+            enqueuePendingHistory(this, savedEntry);
+        }
+
         stopAlarm();
         cancelAlarmNotification();
         runOnMain(this::stopAlertBlink);
@@ -912,7 +1018,19 @@ public class FloatingTimerService extends Service {
             }
         });
         updateOngoingNotification(true);
-        broadcastStateToApp("reset");
+
+        String payload = buildStateJsonWithEvent("reset");
+        if (payload != null) {
+            try {
+                if (savedEntry != null) {
+                    JSONObject obj = new JSONObject(payload);
+                    obj.put("savedSession", savedEntry);
+                    payload = obj.toString();
+                }
+            } catch (Exception ignored) {
+            }
+            MainActivity.notifyJsFromService(payload);
+        }
     }
 
     private void addOneMinuteInternal() {
@@ -1892,9 +2010,21 @@ public class FloatingTimerService extends Service {
             cardPlayPauseLabel.setText(running ? "Pause" : (elapsed > 0 ? "Resume" : "Start"));
             cardPlayPauseLabel.setTextColor(Color.WHITE);
 
-            cardResetBtn.setBackground(roundedRect(chipBg, 12, 0, 0));
-            cardResetIcon.setColorFilter(ink);
-            cardResetLabel.setTextColor(ink);
+            // Smart Reset / Stop button: becomes "Stop" (with square Stop icon) during alert or overtime
+            boolean isAlertOrOvertime = alarmActive || isOvertime;
+            if (isAlertOrOvertime) {
+                cardResetBtn.setBackground(roundedRect(dark ? Color.parseColor("#3B161B") : Color.parseColor("#FEE2E2"), 12, ALERT_RED, 1));
+                cardResetIcon.setImageResource(R.drawable.ic_float_stop);
+                cardResetIcon.setColorFilter(ALERT_RED);
+                cardResetLabel.setText("Stop");
+                cardResetLabel.setTextColor(ALERT_RED);
+            } else {
+                cardResetBtn.setBackground(roundedRect(chipBg, 12, 0, 0));
+                cardResetIcon.setImageResource(R.drawable.ic_float_reset);
+                cardResetIcon.setColorFilter(ink);
+                cardResetLabel.setText("Reset");
+                cardResetLabel.setTextColor(ink);
+            }
 
             if (isCountdown) {
                 cardAddMinBtn.setVisibility(View.VISIBLE);
@@ -2257,6 +2387,17 @@ VECTOR_DRAWABLES = {
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:pathData="M3,12a9,9 0,1 0,3 -6.7L3,8M3,3v5h5" />
+</vector>
+""",
+    "ic_float_stop.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.5,5h11a1.5,1.5 0,0 1,1.5 1.5v11a1.5,1.5 0,0 1,-1.5 1.5h-11a1.5,1.5 0,0 1,-1.5 -1.5v-11a1.5,1.5 0,0 1,1.5 -1.5z" />
 </vector>
 """,
     "ic_float_open.xml": """<?xml version="1.0" encoding="utf-8"?>
