@@ -650,55 +650,64 @@ export default function App() {
     bridge?.setVolumeMode?.(activeTab === 'tally' && !historyOpen);
   }, [activeTab, historyOpen]);
 
+  const nativeHydratedRef = useRef(false);
+  const lastNativeStateRef = useRef<string | null>(null);
+  const lastNativeCueRef = useRef<string | null>(null);
+
   // Helper to serialize timer state for native FloatingTimerService
-  const buildFloatingPayload = useCallback(() => {
-    const accentHex = isDark ? activePalette.darkAccent : activePalette.lightAccent;
-    return JSON.stringify({
-      mode: timer.config.mode,
-      running: timer.status === 'running',
-      targetDurationMs: timer.config.targetDurationMs,
-      accumulatedMs: timer.accumulatedMs,
-      anchorTimestamp: timer.anchorTimestamp ?? 0,
-      overtimeAlerted: Boolean(timer.overtimeAlerted),
-      accentHex,
-      isDark,
-      soundEnabled: settings.soundEnabled,
-      hapticsEnabled: settings.hapticsEnabled,
-    });
-  }, [
-    timer,
-    isDark,
-    activePalette,
-    settings.soundEnabled,
-    settings.hapticsEnabled,
-  ]);
-
-  // Keep native FloatingTimerService synced with React timer/theme/sound changes
-  useEffect(() => {
-    const bridge = (
-      window as unknown as {
-        TPTNative?: { syncFloatingTimer?: (json: string) => void };
+  const buildFloatingPayload = useCallback(
+    (syncKind: 'state' | 'appearance' | 'cue' = 'state') => {
+      const accentHex = isDark ? activePalette.darkAccent : activePalette.lightAccent;
+      if (syncKind === 'appearance') {
+        return JSON.stringify({ syncKind, accentHex, isDark });
       }
-    ).TPTNative;
-    if (typeof bridge?.syncFloatingTimer !== 'function') return;
-    bridge.syncFloatingTimer(buildFloatingPayload());
-  }, [buildFloatingPayload]);
+      if (syncKind === 'cue') {
+        return JSON.stringify({
+          syncKind,
+          soundEnabled: settings.soundEnabled,
+          hapticsEnabled: settings.hapticsEnabled,
+        });
+      }
+      return JSON.stringify({
+        syncKind: 'state',
+        mode: timer.config.mode,
+        running: timer.status === 'running',
+        targetDurationMs: timer.config.targetDurationMs,
+        accumulatedMs: timer.accumulatedMs,
+        anchorTimestamp: timer.anchorTimestamp ?? 0,
+        overtimeAlerted: Boolean(timer.overtimeAlerted),
+        accentHex,
+        isDark,
+        soundEnabled: settings.soundEnabled,
+        hapticsEnabled: settings.hapticsEnabled,
+      });
+    },
+    [
+      timer,
+      isDark,
+      activePalette,
+      settings.soundEnabled,
+      settings.hapticsEnabled,
+    ]
+  );
 
-  // Listen for actions from FloatingTimerService (Pause/Resume/Dismiss/Tap-to-open/Overlay permission)
-  useEffect(() => {
-    const onNativeTimerAction = (e: Event) => {
-      const detail = (
-        e as CustomEvent<{
-          event?: string;
-          mode?: TimerMode;
-          running?: boolean;
-          targetDurationMs?: number;
-          accumulatedMs?: number;
-          overlayVisible?: boolean;
-          alarmTriggered?: boolean;
-        }>
-      ).detail;
-      if (!detail) return;
+  // Apply authoritative state snapshot received from FloatingTimerService
+  const applyNativeSnapshot = useCallback(
+    (
+      detail: {
+        event?: string;
+        mode?: TimerMode;
+        running?: boolean;
+        targetDurationMs?: number;
+        accumulatedMs?: number;
+        overlayVisible?: boolean;
+        alarmTriggered?: boolean;
+        soundEnabled?: boolean;
+        hapticsEnabled?: boolean;
+        updatedAt?: number;
+      },
+      isInitialHydration = false
+    ) => {
       if (typeof detail.overlayVisible === 'boolean') {
         setFloatingActive(detail.overlayVisible);
       }
@@ -709,37 +718,186 @@ export default function App() {
       if (detail.event === 'alarm_triggered') {
         triggerVisualFlash('Overtime');
       }
+
+      if (
+        typeof detail.soundEnabled === 'boolean' ||
+        typeof detail.hapticsEnabled === 'boolean'
+      ) {
+        const nextSound = detail.soundEnabled;
+        const nextHaptics = detail.hapticsEnabled;
+        setSettings((prev) => {
+          const resolvedSound = typeof nextSound === 'boolean' ? nextSound : prev.soundEnabled;
+          const resolvedHaptics =
+            typeof nextHaptics === 'boolean' ? nextHaptics : prev.hapticsEnabled;
+          lastNativeCueRef.current = `${resolvedSound}|${resolvedHaptics}`;
+          if (resolvedSound === prev.soundEnabled && resolvedHaptics === prev.hapticsEnabled) {
+            return prev;
+          }
+          return {
+            ...prev,
+            soundEnabled: resolvedSound,
+            hapticsEnabled: resolvedHaptics,
+          };
+        });
+      }
+
+      if (detail.event === 'set_alert_cue') {
+        return;
+      }
+
       const now = Date.now();
       setNowMs(now);
+
+      if (detail.event === 'reset') {
+        setTimer((prev) => {
+          lastNativeStateRef.current = `${prev.config.mode}|${prev.config.targetDurationMs}|idle|0|0|false`;
+          return {
+            ...prev,
+            status: 'idle',
+            accumulatedMs: 0,
+            anchorTimestamp: null,
+            lastIntervalCueIndex: 0,
+            overtimeAlerted: false,
+            laps: [],
+          };
+        });
+        return;
+      }
+
+      const deliveryLagMs =
+        Boolean(detail.running) && typeof detail.updatedAt === 'number' && detail.updatedAt > 0
+          ? Math.max(0, Math.min(5000, now - detail.updatedAt))
+          : 0;
+
       setTimer((prev) => {
         const nextMode: TimerMode =
           detail.mode === 'stopwatch' ? 'stopwatch' : 'countdown';
         const nextRunning = Boolean(detail.running);
-        const nextAccum =
+        const rawAccum =
           typeof detail.accumulatedMs === 'number'
             ? Math.max(0, detail.accumulatedMs)
             : prev.accumulatedMs;
+        const nextAccum = nextRunning ? rawAccum + deliveryLagMs : rawAccum;
+        const nextTarget =
+          typeof detail.targetDurationMs === 'number'
+            ? Math.max(1000, detail.targetDurationMs)
+            : prev.config.targetDurationMs;
         const nextStatus = nextRunning
           ? 'running'
           : nextAccum > 0
           ? 'paused'
           : 'idle';
+        const nextAnchor = nextRunning ? now : null;
+        const authoritativeAlarm =
+          isInitialHydration ||
+          detail.event === 'add_minute' ||
+          detail.event === 'dismiss' ||
+          detail.event === 'resume' ||
+          detail.event === 'open_app';
+        const nextOvertimeAlerted = authoritativeAlarm
+          ? Boolean(detail.alarmTriggered)
+          : Boolean(detail.alarmTriggered || prev.overtimeAlerted);
+
+        lastNativeStateRef.current = `${nextMode}|${nextTarget}|${nextStatus}|${nextAccum}|${nextAnchor ?? 0}|${nextOvertimeAlerted}`;
+
         return {
           ...prev,
           config: {
             ...prev.config,
             mode: nextMode,
-            targetDurationMs:
-              typeof detail.targetDurationMs === 'number'
-                ? Math.max(1000, detail.targetDurationMs)
-                : prev.config.targetDurationMs,
+            targetDurationMs: nextTarget,
           },
           status: nextStatus,
           accumulatedMs: nextAccum,
-          anchorTimestamp: nextRunning ? now : null,
-          overtimeAlerted: Boolean(detail.alarmTriggered || prev.overtimeAlerted),
+          anchorTimestamp: nextAnchor,
+          overtimeAlerted: nextOvertimeAlerted,
         };
       });
+    },
+    [triggerVisualFlash]
+  );
+
+  // Hydrate from authoritative FloatingTimerService on initial mount BEFORE any React sync runs
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { getNativeTimerState?: () => string };
+      }
+    ).TPTNative;
+    if (typeof bridge?.getNativeTimerState === 'function') {
+      try {
+        const raw = bridge.getNativeTimerState();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            applyNativeSnapshot(parsed, true);
+          }
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+    nativeHydratedRef.current = true;
+  }, [applyNativeSnapshot]);
+
+  // Sync only appearance changes (theme/palette) without ever touching running timer state
+  useEffect(() => {
+    if (!nativeHydratedRef.current) return;
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { syncFloatingTimer?: (json: string) => void };
+      }
+    ).TPTNative;
+    if (typeof bridge?.syncFloatingTimer !== 'function') return;
+    bridge.syncFloatingTimer(buildFloatingPayload('appearance'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDark, activePalette]);
+
+  // Sync only alert cue changes (sound/haptics) without touching running timer state
+  useEffect(() => {
+    if (!nativeHydratedRef.current) return;
+    const cueSig = `${settings.soundEnabled}|${settings.hapticsEnabled}`;
+    if (lastNativeCueRef.current === cueSig) return;
+    lastNativeCueRef.current = cueSig;
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { syncFloatingTimer?: (json: string) => void };
+      }
+    ).TPTNative;
+    if (typeof bridge?.syncFloatingTimer !== 'function') return;
+    bridge.syncFloatingTimer(buildFloatingPayload('cue'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.soundEnabled, settings.hapticsEnabled]);
+
+  // Sync explicit React timer state changes to FloatingTimerService
+  useEffect(() => {
+    if (!nativeHydratedRef.current) return;
+    const stateSig = `${timer.config.mode}|${timer.config.targetDurationMs}|${timer.status}|${timer.accumulatedMs}|${timer.anchorTimestamp ?? 0}|${Boolean(timer.overtimeAlerted)}`;
+    if (lastNativeStateRef.current === stateSig) return;
+    lastNativeStateRef.current = stateSig;
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { syncFloatingTimer?: (json: string) => void };
+      }
+    ).TPTNative;
+    if (typeof bridge?.syncFloatingTimer !== 'function') return;
+    bridge.syncFloatingTimer(buildFloatingPayload('state'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    timer.config.mode,
+    timer.config.targetDurationMs,
+    timer.status,
+    timer.accumulatedMs,
+    timer.anchorTimestamp,
+    timer.overtimeAlerted,
+  ]);
+
+  // Listen for actions from FloatingTimerService (Pause/Resume/Reset/+1m/Alert Cue/Dismiss/Open App/Permission)
+  useEffect(() => {
+    const onNativeTimerAction = (e: Event) => {
+      const detail = (e as CustomEvent<Record<string, unknown>>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      applyNativeSnapshot(detail);
     };
 
     const onOpenTimerTab = () => {
@@ -764,7 +922,7 @@ export default function App() {
       window.removeEventListener('tpt:open-timer-tab', onOpenTimerTab);
       window.removeEventListener('tpt:overlay-permission-changed', onOverlayPermissionChanged);
     };
-  }, [triggerVisualFlash, showToast]);
+  }, [applyNativeSnapshot, showToast]);
 
   const handleToggleFloating = useCallback(() => {
     const bridge = (
@@ -791,7 +949,7 @@ export default function App() {
       return;
     }
 
-    const started = bridge.startFloatingTimer(buildFloatingPayload());
+    const started = bridge.startFloatingTimer(buildFloatingPayload('state'));
     if (started) {
       setFloatingActive(true);
       showToast('Floating timer enabled');

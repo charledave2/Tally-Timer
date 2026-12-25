@@ -66,6 +66,7 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleIncomingIntent(intent);
+        pushLiveNativeState("resume");
     }
 
     @Override
@@ -87,10 +88,7 @@ public class MainActivity extends BridgeActivity {
                 pendingOverlayJson = null;
             }
         }
-        String nativeState = FloatingTimerService.buildStateJson();
-        if (nativeState != null && !nativeState.isEmpty()) {
-            emitJsEvent("tpt:native-timer-action", nativeState);
-        }
+        pushLiveNativeState("resume");
     }
 
     @Override
@@ -101,11 +99,19 @@ public class MainActivity extends BridgeActivity {
         super.onDestroy();
     }
 
+    private void pushLiveNativeState(String eventName) {
+        String nativeState = FloatingTimerService.buildStateJsonWithEvent(eventName);
+        if (nativeState != null && !nativeState.isEmpty()) {
+            emitJsEvent("tpt:native-timer-action", nativeState);
+        }
+    }
+
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         if ("timer".equals(intent.getStringExtra("openTab"))) {
             intent.removeExtra("openTab");
             emitJsEvent("tpt:open-timer-tab", "{}");
+            pushLiveNativeState("open_app");
         }
     }
 
@@ -314,28 +320,30 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void syncFloatingTimer(String jsonState) {
+            String safeJson = jsonState != null ? jsonState : "{}";
             if (!FloatingTimerService.isServiceRunning()) {
-                // Start background alarm service automatically if a countdown/stopwatch is running
                 try {
-                    JSONObject obj = new JSONObject(jsonState != null ? jsonState : "{}");
-                    if (obj.optBoolean("running", false)) {
+                    JSONObject obj = new JSONObject(safeJson);
+                    String syncKind = obj.optString("syncKind", "state");
+                    if ("state".equals(syncKind) && obj.optBoolean("running", false)) {
                         runOnUiThread(() -> {
                             ensureNotificationPermission();
-                            startOverlayService(jsonState, FloatingTimerService.ACTION_SYNC);
+                            startOverlayService(safeJson, FloatingTimerService.ACTION_SYNC);
                         });
                     }
                 } catch (Exception ignored) {
                 }
                 return;
             }
-            runOnUiThread(() -> startOverlayService(jsonState, FloatingTimerService.ACTION_SYNC));
+            runOnUiThread(() -> startOverlayService(safeJson, FloatingTimerService.ACTION_SYNC));
         }
 
         @JavascriptInterface
         public void stopFloatingTimer() {
+            if (!FloatingTimerService.isServiceRunning()) return;
             runOnUiThread(() -> {
                 Intent intent = new Intent(MainActivity.this, FloatingTimerService.class);
-                intent.setAction(FloatingTimerService.ACTION_STOP);
+                intent.setAction(FloatingTimerService.ACTION_HIDE_OVERLAY);
                 startService(intent);
             });
         }
@@ -399,6 +407,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
@@ -424,6 +433,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -447,6 +457,7 @@ public class FloatingTimerService extends Service {
     private static final int DEFAULT_ACCENT = Color.parseColor("#FF5A1F");
     private static final int ALERT_RED = Color.parseColor("#DC2626");
 
+    private static final Object STATE_LOCK = new Object();
     private static volatile boolean serviceRunning = false;
     private static volatile boolean overlayShowing = false;
     private static volatile String sMode = "countdown";
@@ -454,21 +465,48 @@ public class FloatingTimerService extends Service {
     private static volatile long sTargetDurationMs = 180_000L;
     private static volatile long sAccumulatedMs = 0L;
     private static volatile long sAnchorElapsedRealtime = 0L;
-    private static volatile long sAnchorWallClockMs = 0L;
     private static volatile boolean sAlarmTriggered = false;
     private static volatile boolean sAlarmDismissed = false;
     private static volatile boolean sHasStartedOnce = false;
+    private static volatile int sAccentColor = DEFAULT_ACCENT;
+    private static volatile boolean sIsDark = false;
+    private static volatile boolean sSoundEnabled = true;
+    private static volatile boolean sHapticsEnabled = true;
 
     private WindowManager windowManager;
     private WindowManager.LayoutParams overlayParams;
-    private View overlayView;
+    private FrameLayout rootFrame;
+
+    // Collapsed pill views
     private LinearLayout pillContainer;
-    private View dotView;
-    private ObjectAnimator dotPulse;
-    private TextView timeText;
-    private ImageView playPauseBtn;
-    private TextView dismissBtn;
-    private ImageView closeBtn;
+    private View pillDotView;
+    private ObjectAnimator pillDotPulse;
+    private TextView pillTimeText;
+    private TextView pillDismissBtn;
+
+    // Expanded card views
+    private LinearLayout cardContainer;
+    private LinearLayout cardHeaderRow;
+    private View cardDotView;
+    private ObjectAnimator cardDotPulse;
+    private TextView cardModeLabel;
+    private TextView cardTimeText;
+    private ImageView cardCollapseBtn;
+    private ImageView cardCloseBtn;
+    private TextView cardDismissBtn;
+    private LinearLayout cardPlayPauseBtn;
+    private ImageView cardPlayPauseIcon;
+    private TextView cardPlayPauseLabel;
+    private LinearLayout cardResetBtn;
+    private ImageView cardResetIcon;
+    private TextView cardResetLabel;
+    private TextView cardAddMinBtn;
+    private LinearLayout cardAlertCueBtn;
+    private ImageView cardAlertCueIcon;
+    private TextView cardAlertCueLabel;
+    private LinearLayout cardOpenAppBtn;
+    private ImageView cardOpenAppIcon;
+    private TextView cardOpenAppLabel;
 
     private Handler handler;
     private Runnable tickRunnable;
@@ -476,12 +514,9 @@ public class FloatingTimerService extends Service {
     private PowerManager.WakeLock wakeLock;
     private NotificationManager notificationManager;
 
-    private int accentColor = DEFAULT_ACCENT;
-    private boolean isDark = false;
-    private boolean soundEnabled = true;
-    private boolean hapticsEnabled = true;
     private boolean wantOverlay = false;
-    private String lastRenderedMode = "";
+    private boolean isExpanded = false;
+    private String lastRenderedKey = "";
     private long lastNotifUpdateMs = 0L;
 
     public static boolean isServiceRunning() {
@@ -493,29 +528,46 @@ public class FloatingTimerService extends Service {
     }
 
     public static String buildStateJson() {
-        if (!sHasStartedOnce) return null;
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("mode", sMode);
-            obj.put("running", sRunning);
-            obj.put("targetDurationMs", sTargetDurationMs);
-            obj.put("accumulatedMs", getCurrentElapsedMs());
-            obj.put("overlayVisible", overlayShowing);
-            obj.put("alarmTriggered", sAlarmTriggered);
-            obj.put("alarmDismissed", sAlarmDismissed);
-            obj.put("serviceRunning", serviceRunning);
-            obj.put("updatedAt", System.currentTimeMillis());
-            return obj.toString();
-        } catch (Exception e) {
-            return null;
+        return buildStateJsonWithEvent(null);
+    }
+
+    public static String buildStateJsonWithEvent(String eventName) {
+        synchronized (STATE_LOCK) {
+            if (!sHasStartedOnce) return null;
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("mode", sMode);
+                obj.put("running", sRunning);
+                obj.put("targetDurationMs", sTargetDurationMs);
+                obj.put("accumulatedMs", getCurrentElapsedMsLocked());
+                obj.put("overlayVisible", overlayShowing);
+                obj.put("alarmTriggered", sAlarmTriggered);
+                obj.put("alarmDismissed", sAlarmDismissed);
+                obj.put("soundEnabled", sSoundEnabled);
+                obj.put("hapticsEnabled", sHapticsEnabled);
+                obj.put("serviceRunning", serviceRunning);
+                obj.put("updatedAt", System.currentTimeMillis());
+                if (eventName != null && !eventName.isEmpty()) {
+                    obj.put("event", eventName);
+                }
+                return obj.toString();
+            } catch (Exception e) {
+                return null;
+            }
         }
     }
 
-    private static long getCurrentElapsedMs() {
+    private static long getCurrentElapsedMsLocked() {
         if (sRunning && sAnchorElapsedRealtime > 0L) {
             return Math.max(0L, sAccumulatedMs + (SystemClock.elapsedRealtime() - sAnchorElapsedRealtime));
         }
         return Math.max(0L, sAccumulatedMs);
+    }
+
+    private static long getCurrentElapsedMs() {
+        synchronized (STATE_LOCK) {
+            return getCurrentElapsedMsLocked();
+        }
     }
 
     @Override
@@ -537,6 +589,14 @@ public class FloatingTimerService extends Service {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (overlayShowing && rootFrame != null) {
+            rootFrame.post(this::clampOverlayToScreen);
+        }
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
         String json = intent != null ? intent.getStringExtra(EXTRA_STATE_JSON) : null;
@@ -546,10 +606,12 @@ public class FloatingTimerService extends Service {
             cancelAlarmNotification();
             removeOverlay();
             releaseWakeLock();
-            sRunning = false;
-            sAlarmTriggered = false;
-            sAlarmDismissed = false;
-            sHasStartedOnce = false;
+            synchronized (STATE_LOCK) {
+                sRunning = false;
+                sAlarmTriggered = false;
+                sAlarmDismissed = false;
+                sHasStartedOnce = false;
+            }
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -562,10 +624,12 @@ public class FloatingTimerService extends Service {
         }
 
         if (ACTION_HIDE_OVERLAY.equals(action)) {
-            wantOverlay = false;
-            removeOverlay();
-            broadcastStateToApp("overlay_hidden");
-            if (!sRunning && !sAlarmTriggered) {
+            hideOverlayKeepingTimer();
+            boolean shouldStop;
+            synchronized (STATE_LOCK) {
+                shouldStop = !sRunning && !sAlarmTriggered;
+            }
+            if (shouldStop) {
                 stopForegroundCompat();
                 stopSelf();
                 return START_NOT_STICKY;
@@ -581,19 +645,25 @@ public class FloatingTimerService extends Service {
         }
 
         if (json != null && !json.isEmpty()) {
-            applyIncomingJson(json);
+            applyIncomingJson(json, ACTION_START.equals(action));
         }
 
         if (ACTION_START.equals(action)) {
             wantOverlay = true;
+            isExpanded = false;
             startForegroundCompat(buildOngoingNotification());
             if (canDrawOverlay()) {
                 ensureOverlayView();
+                applyExpandedState();
                 renderOverlay();
             }
         } else if (ACTION_SYNC.equals(action)) {
             startForegroundCompat(buildOngoingNotification());
-            if (!sRunning && !wantOverlay && !overlayShowing && !isAlarmActive()) {
+            boolean keepAlive;
+            synchronized (STATE_LOCK) {
+                keepAlive = sRunning || wantOverlay || overlayShowing || isAlarmActiveLocked();
+            }
+            if (!keepAlive) {
                 releaseWakeLock();
                 stopForegroundCompat();
                 stopSelf();
@@ -614,67 +684,121 @@ public class FloatingTimerService extends Service {
         return START_STICKY;
     }
 
-    private void applyIncomingJson(String json) {
+    private void applyIncomingJson(String json, boolean isExplicitStart) {
         try {
             JSONObject obj = new JSONObject(json);
-            String newMode = "stopwatch".equals(obj.optString("mode")) ? "stopwatch" : "countdown";
-            boolean newRunning = obj.optBoolean("running", false);
-            long newTarget = Math.max(1000L, obj.optLong("targetDurationMs", 180_000L));
-            long newAccum = Math.max(0L, obj.optLong("accumulatedMs", 0L));
-            long anchorWall = obj.optLong("anchorTimestamp", 0L);
+            String syncKind = obj.optString("syncKind", "state");
 
-            if (newRunning && anchorWall > 0L) {
-                long deltaSinceAnchor = Math.max(0L, System.currentTimeMillis() - anchorWall);
-                sAccumulatedMs = newAccum + deltaSinceAnchor;
-                sAnchorElapsedRealtime = SystemClock.elapsedRealtime();
-                sAnchorWallClockMs = System.currentTimeMillis();
-            } else {
-                sAccumulatedMs = newAccum;
-                sAnchorElapsedRealtime = 0L;
-                sAnchorWallClockMs = 0L;
+            if (obj.has("accentHex")) {
+                String accentHex = obj.optString("accentHex", "#FF5A1F");
+                try {
+                    sAccentColor = Color.parseColor(accentHex);
+                } catch (IllegalArgumentException ignored) {
+                    sAccentColor = DEFAULT_ACCENT;
+                }
+            }
+            if (obj.has("isDark")) {
+                sIsDark = obj.optBoolean("isDark", sIsDark);
             }
 
-            boolean wasReset = !newRunning && newAccum == 0L;
-            if (wasReset || !newMode.equals(sMode) || newTarget != sTargetDurationMs) {
+            if ("appearance".equals(syncKind)) {
+                lastRenderedKey = "";
+                return;
+            }
+
+            if ("cue".equals(syncKind)) {
+                synchronized (STATE_LOCK) {
+                    if (obj.has("soundEnabled")) {
+                        sSoundEnabled = obj.optBoolean("soundEnabled", sSoundEnabled);
+                    }
+                    if (obj.has("hapticsEnabled")) {
+                        sHapticsEnabled = obj.optBoolean("hapticsEnabled", sHapticsEnabled);
+                    }
+                }
+                applyLiveAlertCueChanges();
+                lastRenderedKey = "";
+                return;
+            }
+
+            // Full state sync ("state" or ACTION_START)
+            boolean shouldStopAlarm = false;
+            synchronized (STATE_LOCK) {
+                if (obj.has("soundEnabled")) {
+                    sSoundEnabled = obj.optBoolean("soundEnabled", sSoundEnabled);
+                }
+                if (obj.has("hapticsEnabled")) {
+                    sHapticsEnabled = obj.optBoolean("hapticsEnabled", sHapticsEnabled);
+                }
+
+                // If the service is already running an active timer and this is a passive sync
+                // (not an explicit user action), keep the service's authoritative timer state.
+                if (!isExplicitStart && obj.optBoolean("passive", false) && sHasStartedOnce) {
+                    return;
+                }
+
+                String newMode = "stopwatch".equals(obj.optString("mode")) ? "stopwatch" : "countdown";
+                boolean newRunning = obj.optBoolean("running", false);
+                long newTarget = Math.max(1000L, obj.optLong("targetDurationMs", 180_000L));
+                long newAccum = Math.max(0L, obj.optLong("accumulatedMs", 0L));
+                long anchorWall = obj.optLong("anchorTimestamp", 0L);
+
+                long effectiveAccum;
+                long effectiveAnchor;
+                if (newRunning && anchorWall > 0L) {
+                    long deltaSinceAnchor = Math.max(0L, System.currentTimeMillis() - anchorWall);
+                    effectiveAccum = newAccum + deltaSinceAnchor;
+                    effectiveAnchor = SystemClock.elapsedRealtime();
+                } else {
+                    effectiveAccum = newAccum;
+                    effectiveAnchor = 0L;
+                }
+
+                boolean wasReset = !newRunning && newAccum == 0L;
+                if (wasReset || !newMode.equals(sMode) || newTarget != sTargetDurationMs) {
+                    if (wasReset || !newMode.equals(sMode) || effectiveAccum < newTarget) {
+                        shouldStopAlarm = true;
+                        sAlarmTriggered = false;
+                        sAlarmDismissed = false;
+                    }
+                } else if ("countdown".equals(newMode) && effectiveAccum < newTarget) {
+                    shouldStopAlarm = true;
+                    sAlarmTriggered = false;
+                    sAlarmDismissed = false;
+                } else if (obj.optBoolean("overtimeAlerted", false) && !sAlarmTriggered) {
+                    sAlarmTriggered = true;
+                    sAlarmDismissed = true;
+                }
+
+                sMode = newMode;
+                sRunning = newRunning;
+                sTargetDurationMs = newTarget;
+                sAccumulatedMs = effectiveAccum;
+                sAnchorElapsedRealtime = effectiveAnchor;
+                sHasStartedOnce = true;
+            }
+
+            if (shouldStopAlarm) {
                 stopAlarm();
                 cancelAlarmNotification();
-                sAlarmTriggered = false;
-                sAlarmDismissed = false;
-            } else if ("countdown".equals(newMode) && sAccumulatedMs < newTarget) {
-                stopAlarm();
-                cancelAlarmNotification();
-                sAlarmTriggered = false;
-                sAlarmDismissed = false;
-            } else if (obj.optBoolean("overtimeAlerted", false) && !sAlarmTriggered) {
-                // App already sounded the initial alert before user popped out the overlay
-                sAlarmTriggered = true;
-                sAlarmDismissed = true;
             }
-
-            sMode = newMode;
-            sRunning = newRunning;
-            sTargetDurationMs = newTarget;
-            sHasStartedOnce = true;
-
-            String accentHex = obj.optString("accentHex", "#FF5A1F");
-            try {
-                accentColor = Color.parseColor(accentHex);
-            } catch (IllegalArgumentException ignored) {
-                accentColor = DEFAULT_ACCENT;
-            }
-            isDark = obj.optBoolean("isDark", false);
-            soundEnabled = obj.optBoolean("soundEnabled", true);
-            hapticsEnabled = obj.optBoolean("hapticsEnabled", true);
+            applyLiveAlertCueChanges();
+            lastRenderedKey = "";
         } catch (Exception ignored) {
         }
     }
 
     private void onTick() {
-        long elapsed = getCurrentElapsedMs();
+        boolean shouldTriggerAlarm = false;
+        synchronized (STATE_LOCK) {
+            long elapsed = getCurrentElapsedMsLocked();
+            if ("countdown".equals(sMode) && sRunning && elapsed >= sTargetDurationMs && !sAlarmTriggered) {
+                sAlarmTriggered = true;
+                sAlarmDismissed = false;
+                shouldTriggerAlarm = true;
+            }
+        }
 
-        if ("countdown".equals(sMode) && sRunning && elapsed >= sTargetDurationMs && !sAlarmTriggered) {
-            sAlarmTriggered = true;
-            sAlarmDismissed = false;
+        if (shouldTriggerAlarm) {
             triggerAlarmAlert();
             sendAlarmNotification();
             broadcastStateToApp("alarm_triggered");
@@ -690,50 +814,155 @@ public class FloatingTimerService extends Service {
         }
     }
 
-    private boolean isAlarmActive() {
+    private boolean isAlarmActiveLocked() {
         return sAlarmTriggered && !sAlarmDismissed;
+    }
+
+    private boolean isAlarmActive() {
+        synchronized (STATE_LOCK) {
+            return isAlarmActiveLocked();
+        }
     }
 
     private void togglePauseInternal() {
         long nowElapsed = SystemClock.elapsedRealtime();
-        if (sRunning) {
-            sAccumulatedMs = getCurrentElapsedMs();
-            sRunning = false;
-            sAnchorElapsedRealtime = 0L;
-            sAnchorWallClockMs = 0L;
-        } else {
-            sRunning = true;
-            sAnchorElapsedRealtime = nowElapsed;
-            sAnchorWallClockMs = System.currentTimeMillis();
+        synchronized (STATE_LOCK) {
+            if (sRunning) {
+                sAccumulatedMs = getCurrentElapsedMsLocked();
+                sRunning = false;
+                sAnchorElapsedRealtime = 0L;
+            } else {
+                sRunning = true;
+                sAnchorElapsedRealtime = nowElapsed;
+            }
+            sHasStartedOnce = true;
         }
+        playControlHaptic();
         syncWakeLock();
         if (overlayShowing) renderOverlay();
         updateOngoingNotification(true);
     }
 
-    private void dismissAlarmInternal() {
-        sAlarmDismissed = true;
+    private void resetTimerInternal() {
+        synchronized (STATE_LOCK) {
+            sRunning = false;
+            sAccumulatedMs = 0L;
+            sAnchorElapsedRealtime = 0L;
+            sAlarmTriggered = false;
+            sAlarmDismissed = false;
+            sHasStartedOnce = true;
+        }
         stopAlarm();
         cancelAlarmNotification();
+        playControlHaptic();
+        syncWakeLock();
+        lastRenderedKey = "";
+        if (overlayShowing) renderOverlay();
+        updateOngoingNotification(true);
+        broadcastStateToApp("reset");
+    }
+
+    private void addOneMinuteInternal() {
+        boolean clearedAlarm = false;
+        synchronized (STATE_LOCK) {
+            if (!"countdown".equals(sMode)) return;
+            sTargetDurationMs += 60_000L;
+            long elapsed = getCurrentElapsedMsLocked();
+            if (elapsed < sTargetDurationMs && (sAlarmTriggered || sAlarmDismissed)) {
+                sAlarmTriggered = false;
+                sAlarmDismissed = false;
+                clearedAlarm = true;
+            }
+            sHasStartedOnce = true;
+        }
+        if (clearedAlarm) {
+            stopAlarm();
+            cancelAlarmNotification();
+        }
+        playControlHaptic();
+        lastRenderedKey = "";
+        if (overlayShowing) renderOverlay();
+        updateOngoingNotification(true);
+        broadcastStateToApp("add_minute");
+    }
+
+    private void cycleAlertCueInternal() {
+        synchronized (STATE_LOCK) {
+            if (sSoundEnabled && sHapticsEnabled) {
+                // Sound + Vibrate -> Vibrate Only
+                sSoundEnabled = false;
+                sHapticsEnabled = true;
+            } else if (!sSoundEnabled && sHapticsEnabled) {
+                // Vibrate Only -> Silent
+                sSoundEnabled = false;
+                sHapticsEnabled = false;
+            } else {
+                // Silent -> Sound + Vibrate
+                sSoundEnabled = true;
+                sHapticsEnabled = true;
+            }
+            sHasStartedOnce = true;
+        }
+        applyLiveAlertCueChanges();
+        playControlHaptic();
+        lastRenderedKey = "";
+        if (overlayShowing) renderOverlay();
+        broadcastStateToApp("set_alert_cue");
+    }
+
+    private void applyLiveAlertCueChanges() {
+        if (!sSoundEnabled && alarmPlayer != null) {
+            stopAlarmSoundOnly();
+        }
+        if (!sHapticsEnabled) {
+            stopAlarmVibrationOnly();
+        }
+    }
+
+    private void hideOverlayKeepingTimer() {
+        wantOverlay = false;
+        isExpanded = false;
+        removeOverlay();
+        broadcastStateToApp("overlay_hidden");
+    }
+
+    private void dismissAlarmInternal() {
+        synchronized (STATE_LOCK) {
+            sAlarmDismissed = true;
+        }
+        stopAlarm();
+        cancelAlarmNotification();
+        lastRenderedKey = "";
         if (overlayShowing) renderOverlay();
         updateOngoingNotification(true);
     }
 
     private void broadcastStateToApp(String eventName) {
+        String payload = buildStateJsonWithEvent(eventName);
+        if (payload != null) {
+            MainActivity.notifyJsFromService(payload);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void playControlHaptic() {
+        if (!sHapticsEnabled) return;
         try {
-            String base = buildStateJson();
-            if (base == null) return;
-            JSONObject obj = new JSONObject(base);
-            obj.put("event", eventName);
-            MainActivity.notifyJsFromService(obj.toString());
+            Vibrator vibrator = getDeviceVibrator();
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(18, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vibrator.vibrate(18L);
+            }
         } catch (Exception ignored) {
         }
     }
 
     @SuppressWarnings("deprecation")
     private void triggerAlarmAlert() {
-        if (soundEnabled) {
-            stopAlarm();
+        if (sSoundEnabled) {
+            stopAlarmSoundOnly();
             try {
                 Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
                 if (uri == null) {
@@ -755,11 +984,11 @@ public class FloatingTimerService extends Service {
                     alarmPlayer.start();
                 }
             } catch (Exception ignored) {
-                stopAlarm();
+                stopAlarmSoundOnly();
             }
         }
 
-        if (hapticsEnabled) {
+        if (sHapticsEnabled) {
             try {
                 Vibrator vibrator = getDeviceVibrator();
                 if (vibrator != null && vibrator.hasVibrator()) {
@@ -779,7 +1008,7 @@ public class FloatingTimerService extends Service {
         }
     }
 
-    private void stopAlarm() {
+    private void stopAlarmSoundOnly() {
         if (alarmPlayer != null) {
             try {
                 if (alarmPlayer.isPlaying()) {
@@ -793,6 +1022,9 @@ public class FloatingTimerService extends Service {
             }
             alarmPlayer = null;
         }
+    }
+
+    private void stopAlarmVibrationOnly() {
         try {
             Vibrator vibrator = getDeviceVibrator();
             if (vibrator != null) {
@@ -800,6 +1032,11 @@ public class FloatingTimerService extends Service {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private void stopAlarm() {
+        stopAlarmSoundOnly();
+        stopAlarmVibrationOnly();
     }
 
     @SuppressWarnings("deprecation")
@@ -812,7 +1049,10 @@ public class FloatingTimerService extends Service {
     }
 
     private void syncWakeLock() {
-        boolean needLock = sRunning && "countdown".equals(sMode);
+        boolean needLock;
+        synchronized (STATE_LOCK) {
+            needLock = sRunning && "countdown".equals(sMode);
+        }
         if (needLock) {
             if (wakeLock == null) {
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -851,8 +1091,118 @@ public class FloatingTimerService extends Service {
         ));
     }
 
+    private ObjectAnimator createPulseAnimator(View target) {
+        ObjectAnimator anim = ObjectAnimator.ofFloat(target, "alpha", 1f, 0.25f);
+        anim.setDuration(700L);
+        anim.setRepeatMode(ValueAnimator.REVERSE);
+        anim.setRepeatCount(ValueAnimator.INFINITE);
+        return anim;
+    }
+
+    private View.OnTouchListener createDragTouchListener(final Runnable onShortTap) {
+        final int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        return new View.OnTouchListener() {
+            private int startX;
+            private int startY;
+            private float touchX;
+            private float touchY;
+            private boolean dragged;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (rootFrame == null || overlayParams == null) return false;
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = overlayParams.x;
+                        startY = overlayParams.y;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        dragged = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - touchX;
+                        float dy = event.getRawY() - touchY;
+                        if (!dragged && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
+                            dragged = true;
+                        }
+                        if (dragged) {
+                            DisplayMetrics dm = getResources().getDisplayMetrics();
+                            int maxX = Math.max(0, dm.widthPixels - rootFrame.getWidth());
+                            int maxY = Math.max(0, dm.heightPixels - rootFrame.getHeight());
+                            overlayParams.x = Math.max(0, Math.min(maxX, startX + Math.round(dx)));
+                            overlayParams.y = Math.max(0, Math.min(maxY, startY + Math.round(dy)));
+                            try {
+                                windowManager.updateViewLayout(rootFrame, overlayParams);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!dragged && onShortTap != null) {
+                            onShortTap.run();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        };
+    }
+
+    private void clampOverlayToScreen() {
+        if (rootFrame == null || overlayParams == null || windowManager == null) return;
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int width = rootFrame.getWidth();
+        int height = rootFrame.getHeight();
+        if (width <= 0 || height <= 0) {
+            rootFrame.measure(
+                View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST)
+            );
+            width = rootFrame.getMeasuredWidth();
+            height = rootFrame.getMeasuredHeight();
+        }
+        int pad = dp(8);
+        int maxX = Math.max(pad, dm.widthPixels - width - pad);
+        int maxY = Math.max(pad, dm.heightPixels - height - pad);
+        int clampedX = Math.max(pad, Math.min(maxX, overlayParams.x));
+        int clampedY = Math.max(pad, Math.min(maxY, overlayParams.y));
+        if (clampedX != overlayParams.x || clampedY != overlayParams.y) {
+            overlayParams.x = clampedX;
+            overlayParams.y = clampedY;
+            try {
+                windowManager.updateViewLayout(rootFrame, overlayParams);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void setExpanded(boolean expanded) {
+        if (isExpanded == expanded && rootFrame != null) return;
+        isExpanded = expanded;
+        lastRenderedKey = "";
+        applyExpandedState();
+        renderOverlay();
+        if (rootFrame != null && windowManager != null && overlayParams != null) {
+            try {
+                windowManager.updateViewLayout(rootFrame, overlayParams);
+            } catch (Exception ignored) {
+            }
+            rootFrame.post(this::clampOverlayToScreen);
+        }
+    }
+
+    private void applyExpandedState() {
+        if (pillContainer != null) {
+            pillContainer.setVisibility(isExpanded ? View.GONE : View.VISIBLE);
+        }
+        if (cardContainer != null) {
+            cardContainer.setVisibility(isExpanded ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private void ensureOverlayView() {
-        if (overlayView != null || windowManager == null) return;
+        if (rootFrame != null || windowManager == null) return;
 
         int overlayType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
             ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -870,252 +1220,551 @@ public class FloatingTimerService extends Service {
         overlayParams.x = dp(18);
         overlayParams.y = dp(130);
 
+        rootFrame = new FrameLayout(this);
+
+        buildCollapsedPill();
+        buildExpandedCard();
+
+        rootFrame.addView(pillContainer, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ));
+        rootFrame.addView(cardContainer, new FrameLayout.LayoutParams(
+            dp(264),
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        applyExpandedState();
+
+        try {
+            windowManager.addView(rootFrame, overlayParams);
+            overlayShowing = true;
+            lastRenderedKey = "";
+        } catch (Exception ignored) {
+            rootFrame = null;
+            overlayShowing = false;
+        }
+    }
+
+    private void buildCollapsedPill() {
         pillContainer = new LinearLayout(this);
         pillContainer.setOrientation(LinearLayout.HORIZONTAL);
         pillContainer.setGravity(Gravity.CENTER_VERTICAL);
-        pillContainer.setPadding(dp(12), dp(8), dp(8), dp(8));
+        pillContainer.setPadding(dp(12), dp(9), dp(12), dp(9));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             pillContainer.setElevation(dp(10));
         }
 
-        // Pulsing status dot
-        dotView = new View(this);
+        pillDotView = new View(this);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
         dotLp.setMarginEnd(dp(8));
-        pillContainer.addView(dotView, dotLp);
+        pillContainer.addView(pillDotView, dotLp);
+        pillDotPulse = createPulseAnimator(pillDotView);
 
-        dotPulse = ObjectAnimator.ofFloat(dotView, "alpha", 1f, 0.25f);
-        dotPulse.setDuration(700L);
-        dotPulse.setRepeatMode(ValueAnimator.REVERSE);
-        dotPulse.setRepeatCount(ValueAnimator.INFINITE);
-
-        // Live time text (tabular nums monospace)
-        timeText = new TextView(this);
-        timeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        timeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        timeText.setSingleLine(true);
-        timeText.setFontFeatureSettings("tnum");
-        timeText.setPadding(0, dp(2), dp(10), dp(2));
-        LinearLayout.LayoutParams timeLp = new LinearLayout.LayoutParams(
+        pillTimeText = new TextView(this);
+        pillTimeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pillTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pillTimeText.setSingleLine(true);
+        pillTimeText.setFontFeatureSettings("tnum");
+        pillContainer.addView(pillTimeText, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        pillContainer.addView(timeText, timeLp);
+        ));
 
-        // Dismiss pill button (shown during Time's Up!)
-        dismissBtn = new TextView(this);
-        dismissBtn.setText("Dismiss");
-        dismissBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        dismissBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        dismissBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        dismissBtn.setTextColor(DEFAULT_ACCENT);
+        pillDismissBtn = new TextView(this);
+        pillDismissBtn.setText("Dismiss");
+        pillDismissBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pillDismissBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pillDismissBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
         GradientDrawable dismissBg = new GradientDrawable();
         dismissBg.setCornerRadius(dp(999));
         dismissBg.setColor(Color.WHITE);
-        dismissBtn.setBackground(dismissBg);
-        dismissBtn.setVisibility(View.GONE);
-        dismissBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, FloatingTimerService.class);
-            i.setAction(ACTION_DISMISS_ALARM);
-            startService(i);
+        pillDismissBtn.setBackground(dismissBg);
+        pillDismissBtn.setVisibility(View.GONE);
+        pillDismissBtn.setOnClickListener(v -> {
+            dismissAlarmInternal();
+            broadcastStateToApp("dismiss");
         });
         LinearLayout.LayoutParams dismissLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        dismissLp.setMarginEnd(dp(4));
-        pillContainer.addView(dismissBtn, dismissLp);
+        dismissLp.setMarginStart(dp(10));
+        pillContainer.addView(pillDismissBtn, dismissLp);
 
-        // Compact Play / Pause button
-        playPauseBtn = new ImageView(this);
-        playPauseBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        playPauseBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
-        playPauseBtn.setContentDescription("Pause or resume timer");
-        playPauseBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, FloatingTimerService.class);
-            i.setAction(ACTION_TOGGLE_PAUSE);
-            startService(i);
-        });
-        LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(dp(30), dp(30));
-        ppLp.setMarginEnd(dp(4));
-        pillContainer.addView(playPauseBtn, ppLp);
+        // Tap collapsed pill to EXPAND (does NOT immediately open full-screen app!)
+        View.OnTouchListener expandDrag = createDragTouchListener(() -> setExpanded(true));
+        pillContainer.setOnTouchListener(expandDrag);
+        pillTimeText.setOnTouchListener(expandDrag);
+    }
 
-        // Compact Close (X) button
-        closeBtn = new ImageView(this);
-        closeBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        closeBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
-        closeBtn.setImageResource(R.drawable.ic_float_close);
-        closeBtn.setContentDescription("Close floating timer");
-        closeBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, FloatingTimerService.class);
-            i.setAction(ACTION_HIDE_OVERLAY);
-            startService(i);
-        });
-        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(28), dp(28));
-        pillContainer.addView(closeBtn, closeLp);
-
-        // Draggable anywhere on pill/time; short tap on pill/time opens the app
-        final int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
-        View.OnTouchListener dragListener = new View.OnTouchListener() {
-            private int startX;
-            private int startY;
-            private float touchX;
-            private float touchY;
-            private boolean dragged;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                if (overlayView == null || overlayParams == null) return false;
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startX = overlayParams.x;
-                        startY = overlayParams.y;
-                        touchX = event.getRawX();
-                        touchY = event.getRawY();
-                        dragged = false;
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        float dx = event.getRawX() - touchX;
-                        float dy = event.getRawY() - touchY;
-                        if (!dragged && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
-                            dragged = true;
-                        }
-                        if (dragged) {
-                            DisplayMetrics dm = getResources().getDisplayMetrics();
-                            int maxX = Math.max(0, dm.widthPixels - overlayView.getWidth());
-                            int maxY = Math.max(0, dm.heightPixels - overlayView.getHeight());
-                            overlayParams.x = Math.max(0, Math.min(maxX, startX + Math.round(dx)));
-                            overlayParams.y = Math.max(0, Math.min(maxY, startY + Math.round(dy)));
-                            try {
-                                windowManager.updateViewLayout(overlayView, overlayParams);
-                            } catch (Exception ignored) {
-                            }
-                        }
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        if (!dragged) {
-                            openAppToTimer();
-                        }
-                        return true;
-                    default:
-                        return false;
-                }
-            }
-        };
-
-        pillContainer.setOnTouchListener(dragListener);
-        timeText.setOnTouchListener(dragListener);
-
-        overlayView = pillContainer;
-        try {
-            windowManager.addView(overlayView, overlayParams);
-            overlayShowing = true;
-            lastRenderedMode = "";
-        } catch (Exception ignored) {
-            overlayView = null;
-            overlayShowing = false;
+    private void buildExpandedCard() {
+        cardContainer = new LinearLayout(this);
+        cardContainer.setOrientation(LinearLayout.VERTICAL);
+        cardContainer.setPadding(dp(14), dp(12), dp(14), dp(12));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cardContainer.setElevation(dp(16));
         }
+
+        // 1. HEADER ROW: pulsing dot + live time/label + Collapse + Close (X)
+        cardHeaderRow = new LinearLayout(this);
+        cardHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        cardHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+        cardContainer.addView(cardHeaderRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout headerLeft = new LinearLayout(this);
+        headerLeft.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        );
+        cardHeaderRow.addView(headerLeft, leftLp);
+
+        LinearLayout labelRow = new LinearLayout(this);
+        labelRow.setOrientation(LinearLayout.HORIZONTAL);
+        labelRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerLeft.addView(labelRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        cardDotView = new View(this);
+        LinearLayout.LayoutParams cDotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        cDotLp.setMarginEnd(dp(6));
+        labelRow.addView(cardDotView, cDotLp);
+        cardDotPulse = createPulseAnimator(cardDotView);
+
+        cardModeLabel = new TextView(this);
+        cardModeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        cardModeLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardModeLabel.setSingleLine(true);
+        labelRow.addView(cardModeLabel, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        cardTimeText = new TextView(this);
+        cardTimeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        cardTimeText.setSingleLine(true);
+        cardTimeText.setFontFeatureSettings("tnum");
+        cardTimeText.setPadding(0, dp(2), 0, 0);
+        headerLeft.addView(cardTimeText, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        cardCollapseBtn = new ImageView(this);
+        cardCollapseBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        cardCollapseBtn.setImageResource(R.drawable.ic_float_collapse);
+        cardCollapseBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+        cardCollapseBtn.setContentDescription("Collapse to pill");
+        cardCollapseBtn.setOnClickListener(v -> setExpanded(false));
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        colLp.setMarginEnd(dp(6));
+        cardHeaderRow.addView(cardCollapseBtn, colLp);
+
+        cardCloseBtn = new ImageView(this);
+        cardCloseBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        cardCloseBtn.setImageResource(R.drawable.ic_float_close);
+        cardCloseBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+        cardCloseBtn.setContentDescription("Close floating timer");
+        cardCloseBtn.setOnClickListener(v -> {
+            hideOverlayKeepingTimer();
+            boolean shouldStop;
+            synchronized (STATE_LOCK) {
+                shouldStop = !sRunning && !sAlarmTriggered;
+            }
+            if (shouldStop) {
+                stopForegroundCompat();
+                stopSelf();
+            }
+        });
+        cardHeaderRow.addView(cardCloseBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        // Dragging on expanded card header (or background) moves the card smoothly
+        View.OnTouchListener cardDrag = createDragTouchListener(null);
+        cardHeaderRow.setOnTouchListener(cardDrag);
+        headerLeft.setOnTouchListener(cardDrag);
+        cardContainer.setOnTouchListener(cardDrag);
+
+        // Dismiss Alarm banner button (visible when Time's Up!)
+        cardDismissBtn = new TextView(this);
+        cardDismissBtn.setText("Dismiss Alarm");
+        cardDismissBtn.setGravity(Gravity.CENTER);
+        cardDismissBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cardDismissBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardDismissBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
+        cardDismissBtn.setVisibility(View.GONE);
+        cardDismissBtn.setOnClickListener(v -> {
+            dismissAlarmInternal();
+            broadcastStateToApp("dismiss");
+        });
+        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        cdLp.topMargin = dp(10);
+        cardContainer.addView(cardDismissBtn, cdLp);
+
+        // 2. QUICK CONTROLS ROW: Play/Pause (accent) | Reset | +1m (countdown only)
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ctrlRowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        ctrlRowLp.topMargin = dp(12);
+        cardContainer.addView(controlsRow, ctrlRowLp);
+
+        cardPlayPauseBtn = new LinearLayout(this);
+        cardPlayPauseBtn.setOrientation(LinearLayout.HORIZONTAL);
+        cardPlayPauseBtn.setGravity(Gravity.CENTER);
+        cardPlayPauseBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        cardPlayPauseBtn.setOnClickListener(v -> {
+            togglePauseInternal();
+            broadcastStateToApp("toggle_pause");
+        });
+
+        cardPlayPauseIcon = new ImageView(this);
+        cardPlayPauseIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        LinearLayout.LayoutParams ppiLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        ppiLp.setMarginEnd(dp(5));
+        cardPlayPauseBtn.addView(cardPlayPauseIcon, ppiLp);
+
+        cardPlayPauseLabel = new TextView(this);
+        cardPlayPauseLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cardPlayPauseLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardPlayPauseLabel.setSingleLine(true);
+        cardPlayPauseBtn.addView(cardPlayPauseLabel, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout.LayoutParams ppBtnLp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f
+        );
+        ppBtnLp.setMarginEnd(dp(6));
+        controlsRow.addView(cardPlayPauseBtn, ppBtnLp);
+
+        cardResetBtn = new LinearLayout(this);
+        cardResetBtn.setOrientation(LinearLayout.HORIZONTAL);
+        cardResetBtn.setGravity(Gravity.CENTER);
+        cardResetBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+        cardResetBtn.setOnClickListener(v -> resetTimerInternal());
+
+        cardResetIcon = new ImageView(this);
+        cardResetIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        cardResetIcon.setImageResource(R.drawable.ic_float_reset);
+        LinearLayout.LayoutParams riLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        riLp.setMarginEnd(dp(4));
+        cardResetBtn.addView(cardResetIcon, riLp);
+
+        cardResetLabel = new TextView(this);
+        cardResetLabel.setText("Reset");
+        cardResetLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cardResetLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardResetLabel.setSingleLine(true);
+        cardResetBtn.addView(cardResetLabel, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        );
+        controlsRow.addView(cardResetBtn, resetLp);
+
+        cardAddMinBtn = new TextView(this);
+        cardAddMinBtn.setText("+1m");
+        cardAddMinBtn.setGravity(Gravity.CENTER);
+        cardAddMinBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cardAddMinBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardAddMinBtn.setSingleLine(true);
+        cardAddMinBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        cardAddMinBtn.setOnClickListener(v -> addOneMinuteInternal());
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        addLp.setMarginStart(dp(6));
+        controlsRow.addView(cardAddMinBtn, addLp);
+
+        // 3. FOOTER ROW: Alert Cue quick toggle | Dedicated "Open App" button
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        footerLp.topMargin = dp(8);
+        cardContainer.addView(footerRow, footerLp);
+
+        cardAlertCueBtn = new LinearLayout(this);
+        cardAlertCueBtn.setOrientation(LinearLayout.HORIZONTAL);
+        cardAlertCueBtn.setGravity(Gravity.CENTER_VERTICAL);
+        cardAlertCueBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        cardAlertCueBtn.setOnClickListener(v -> cycleAlertCueInternal());
+
+        cardAlertCueIcon = new ImageView(this);
+        cardAlertCueIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        LinearLayout.LayoutParams aciLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        aciLp.setMarginEnd(dp(6));
+        cardAlertCueBtn.addView(cardAlertCueIcon, aciLp);
+
+        cardAlertCueLabel = new TextView(this);
+        cardAlertCueLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cardAlertCueLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardAlertCueLabel.setSingleLine(true);
+        cardAlertCueBtn.addView(cardAlertCueLabel, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout.LayoutParams cueBtnLp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        );
+        cueBtnLp.setMarginEnd(dp(6));
+        footerRow.addView(cardAlertCueBtn, cueBtnLp);
+
+        cardOpenAppBtn = new LinearLayout(this);
+        cardOpenAppBtn.setOrientation(LinearLayout.HORIZONTAL);
+        cardOpenAppBtn.setGravity(Gravity.CENTER);
+        cardOpenAppBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        cardOpenAppBtn.setOnClickListener(v -> {
+            setExpanded(false);
+            openAppToTimer();
+        });
+
+        cardOpenAppIcon = new ImageView(this);
+        cardOpenAppIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        cardOpenAppIcon.setImageResource(R.drawable.ic_float_open);
+        LinearLayout.LayoutParams oaiLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        oaiLp.setMarginEnd(dp(5));
+        cardOpenAppBtn.addView(cardOpenAppIcon, oaiLp);
+
+        cardOpenAppLabel = new TextView(this);
+        cardOpenAppLabel.setText("Open App");
+        cardOpenAppLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cardOpenAppLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        cardOpenAppLabel.setSingleLine(true);
+        cardOpenAppBtn.addView(cardOpenAppLabel, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        footerRow.addView(cardOpenAppBtn, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+    }
+
+    private void syncPulse(ObjectAnimator anim, View dot, boolean pulse) {
+        if (pulse) {
+            if (anim != null && !anim.isStarted()) {
+                anim.start();
+            }
+        } else {
+            if (anim != null) {
+                anim.cancel();
+            }
+            if (dot != null) {
+                dot.setAlpha(0.65f);
+            }
+        }
+    }
+
+    private GradientDrawable roundedRect(int fill, int radiusDp, int strokeColor, int strokeDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setCornerRadius(dp(radiusDp));
+        gd.setColor(fill);
+        if (strokeDp > 0) {
+            gd.setStroke(dp(strokeDp), strokeColor);
+        }
+        return gd;
     }
 
     private void renderOverlay() {
-        if (overlayView == null || pillContainer == null) return;
+        if (rootFrame == null) return;
 
-        long elapsed = getCurrentElapsedMs();
-        boolean isCountdown = "countdown".equals(sMode);
-        boolean isOvertime = isCountdown && elapsed >= sTargetDurationMs && sHasStartedOnce;
-        boolean alarmActive = isAlarmActive();
+        String mode;
+        boolean running;
+        long target;
+        long elapsed;
+        boolean alarmActive;
+        boolean soundOn;
+        boolean hapticsOn;
+        int accent = sAccentColor;
+        boolean dark = sIsDark;
+        synchronized (STATE_LOCK) {
+            mode = sMode;
+            running = sRunning;
+            target = sTargetDurationMs;
+            elapsed = getCurrentElapsedMsLocked();
+            alarmActive = isAlarmActiveLocked();
+            soundOn = sSoundEnabled;
+            hapticsOn = sHapticsEnabled;
+        }
 
-        String stateKey = (alarmActive ? "alarm" : isOvertime ? "ot" : sRunning ? "run" : "pause")
-            + ":" + isDark + ":" + accentColor;
+        boolean isCountdown = "countdown".equals(mode);
+        boolean isOvertime = isCountdown && elapsed >= target && sHasStartedOnce;
 
-        if (!stateKey.equals(lastRenderedMode)) {
-            lastRenderedMode = stateKey;
+        String stateKey = (isExpanded ? "E" : "C")
+            + ":" + mode
+            + ":" + (alarmActive ? "alarm" : isOvertime ? "ot" : running ? "run" : "pause")
+            + ":" + dark
+            + ":" + accent
+            + ":" + soundOn
+            + ":" + hapticsOn;
 
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(999));
+        if (!stateKey.equals(lastRenderedKey)) {
+            lastRenderedKey = stateKey;
 
-            GradientDrawable dotBg = new GradientDrawable();
-            dotBg.setShape(GradientDrawable.OVAL);
+            int surface = dark ? Color.parseColor("#11151E") : Color.parseColor("#FFFFFF");
+            int chipBg = dark ? Color.parseColor("#1E2532") : Color.parseColor("#F1F3F7");
+            int stroke = isOvertime
+                ? ALERT_RED
+                : (dark ? Color.argb(42, 255, 255, 255) : Color.argb(28, 15, 23, 42));
+            int ink = isOvertime
+                ? ALERT_RED
+                : (dark ? Color.parseColor("#F5F7FA") : Color.parseColor("#111315"));
+            int muted = dark ? Color.parseColor("#9BA3B1") : Color.parseColor("#6B7280");
+            int dotColor = alarmActive
+                ? Color.WHITE
+                : (isOvertime ? ALERT_RED : (running ? accent : muted));
 
-            GradientDrawable btnCircle = new GradientDrawable();
-            btnCircle.setShape(GradientDrawable.OVAL);
+            // Render collapsed pill
+            GradientDrawable pillDotBg = new GradientDrawable();
+            pillDotBg.setShape(GradientDrawable.OVAL);
+            if (alarmActive) {
+                pillContainer.setBackground(roundedRect(accent, 999, Color.WHITE, 2));
+                pillDotBg.setColor(Color.WHITE);
+                pillTimeText.setTextColor(Color.WHITE);
+                pillDismissBtn.setTextColor(accent);
+                pillDismissBtn.setVisibility(View.VISIBLE);
+            } else {
+                pillContainer.setBackground(roundedRect(surface, 999, stroke, isOvertime ? 2 : 1));
+                pillDotBg.setColor(dotColor);
+                pillTimeText.setTextColor(ink);
+                pillDismissBtn.setVisibility(View.GONE);
+            }
+            pillDotView.setBackground(pillDotBg);
+
+            // Render expanded card
+            cardContainer.setBackground(roundedRect(
+                surface, 20, alarmActive ? accent : stroke, (alarmActive || isOvertime) ? 2 : 1
+            ));
+            GradientDrawable cardDotBg = new GradientDrawable();
+            cardDotBg.setShape(GradientDrawable.OVAL);
+            cardDotBg.setColor(alarmActive ? accent : dotColor);
+            cardDotView.setBackground(cardDotBg);
+
+            String modeText = isCountdown ? "COUNTDOWN" : "STOPWATCH";
+            if (alarmActive) {
+                cardModeLabel.setText("TIME'S UP!");
+                cardModeLabel.setTextColor(accent);
+            } else if (isOvertime) {
+                cardModeLabel.setText("OVERTIME");
+                cardModeLabel.setTextColor(ALERT_RED);
+            } else {
+                cardModeLabel.setText(running ? modeText : (modeText + " · PAUSED"));
+                cardModeLabel.setTextColor(muted);
+            }
+            cardTimeText.setTextColor(alarmActive ? accent : ink);
+
+            cardCollapseBtn.setBackground(roundedRect(chipBg, 999, 0, 0));
+            cardCollapseBtn.setColorFilter(ink);
+            cardCloseBtn.setBackground(roundedRect(chipBg, 999, 0, 0));
+            cardCloseBtn.setColorFilter(muted);
 
             if (alarmActive) {
-                bg.setColor(accentColor);
-                bg.setStroke(dp(2), Color.WHITE);
-                dotBg.setColor(Color.WHITE);
-                timeText.setTextColor(Color.WHITE);
-                dismissBtn.setTextColor(accentColor);
-                dismissBtn.setVisibility(View.VISIBLE);
-                playPauseBtn.setVisibility(View.GONE);
-                closeBtn.setColorFilter(Color.WHITE);
+                cardDismissBtn.setBackground(roundedRect(accent, 12, 0, 0));
+                cardDismissBtn.setTextColor(Color.WHITE);
+                cardDismissBtn.setVisibility(View.VISIBLE);
             } else {
-                int surface = isDark ? Color.parseColor("#171C26") : Color.parseColor("#FFFFFF");
-                int stroke = isOvertime
-                    ? ALERT_RED
-                    : (isDark ? Color.argb(38, 255, 255, 255) : Color.argb(26, 15, 23, 42));
-                int ink = isOvertime
-                    ? ALERT_RED
-                    : (isDark ? Color.parseColor("#F5F7FA") : Color.parseColor("#111315"));
-                int muted = isDark ? Color.parseColor("#9BA3B1") : Color.parseColor("#6B7280");
-                int circleFill = isDark ? Color.parseColor("#242C3B") : Color.parseColor("#F1F3F7");
-
-                bg.setColor(surface);
-                bg.setStroke(dp(isOvertime ? 2 : 1), stroke);
-                dotBg.setColor(isOvertime ? ALERT_RED : (sRunning ? accentColor : muted));
-                timeText.setTextColor(ink);
-
-                dismissBtn.setVisibility(View.GONE);
-                playPauseBtn.setVisibility(View.VISIBLE);
-                btnCircle.setColor(circleFill);
-                playPauseBtn.setBackground(btnCircle);
-                playPauseBtn.setImageResource(sRunning ? R.drawable.ic_float_pause : R.drawable.ic_float_play);
-                playPauseBtn.setColorFilter(ink);
-                closeBtn.setColorFilter(muted);
+                cardDismissBtn.setVisibility(View.GONE);
             }
 
-            pillContainer.setBackground(bg);
-            dotView.setBackground(dotBg);
+            // Quick Controls row
+            cardPlayPauseBtn.setBackground(roundedRect(accent, 12, 0, 0));
+            cardPlayPauseIcon.setImageResource(running ? R.drawable.ic_float_pause : R.drawable.ic_float_play);
+            cardPlayPauseIcon.setColorFilter(Color.WHITE);
+            cardPlayPauseLabel.setText(running ? "Pause" : "Start");
+            cardPlayPauseLabel.setTextColor(Color.WHITE);
 
-            if (sRunning || alarmActive) {
-                if (dotPulse != null && !dotPulse.isStarted()) {
-                    dotPulse.start();
-                }
+            cardResetBtn.setBackground(roundedRect(chipBg, 12, 0, 0));
+            cardResetIcon.setColorFilter(ink);
+            cardResetLabel.setTextColor(ink);
+
+            if (isCountdown) {
+                cardAddMinBtn.setVisibility(View.VISIBLE);
+                cardAddMinBtn.setBackground(roundedRect(chipBg, 12, 0, 0));
+                cardAddMinBtn.setTextColor(accent);
             } else {
-                if (dotPulse != null) {
-                    dotPulse.cancel();
-                }
-                dotView.setAlpha(0.65f);
+                cardAddMinBtn.setVisibility(View.GONE);
             }
+
+            // Alert Cue toggle button
+            cardAlertCueBtn.setBackground(roundedRect(chipBg, 12, 0, 0));
+            if (soundOn && hapticsOn) {
+                cardAlertCueIcon.setImageResource(R.drawable.ic_float_bell);
+                cardAlertCueIcon.setColorFilter(accent);
+                cardAlertCueLabel.setText("Sound + Vib");
+                cardAlertCueLabel.setTextColor(ink);
+            } else if (!soundOn && hapticsOn) {
+                cardAlertCueIcon.setImageResource(R.drawable.ic_float_vibrate);
+                cardAlertCueIcon.setColorFilter(accent);
+                cardAlertCueLabel.setText("Vibrate");
+                cardAlertCueLabel.setTextColor(ink);
+            } else {
+                cardAlertCueIcon.setImageResource(R.drawable.ic_float_bell_off);
+                cardAlertCueIcon.setColorFilter(muted);
+                cardAlertCueLabel.setText("Silent");
+                cardAlertCueLabel.setTextColor(muted);
+            }
+
+            // Open App button
+            cardOpenAppBtn.setBackground(roundedRect(chipBg, 12, stroke, 1));
+            cardOpenAppIcon.setColorFilter(ink);
+            cardOpenAppLabel.setTextColor(ink);
+
+            syncPulse(pillDotPulse, pillDotView, !isExpanded && (running || alarmActive));
+            syncPulse(cardDotPulse, cardDotView, isExpanded && (running || alarmActive));
         }
 
-        if (alarmActive) {
-            timeText.setText("Time's Up!");
-        } else if (isCountdown) {
+        String displayClock;
+        if (isCountdown) {
             if (isOvertime) {
-                timeText.setText("+" + formatDuration(elapsed - sTargetDurationMs));
+                displayClock = "+" + formatDuration(elapsed - target);
             } else {
-                timeText.setText(formatDuration(Math.max(0L, sTargetDurationMs - elapsed)));
+                displayClock = formatDuration(Math.max(0L, target - elapsed));
             }
         } else {
-            timeText.setText(formatDuration(elapsed));
+            displayClock = formatDuration(elapsed);
         }
+
+        pillTimeText.setText(alarmActive ? "Time's Up!" : displayClock);
+        cardTimeText.setText(displayClock);
     }
 
     private void removeOverlay() {
-        if (dotPulse != null) {
-            dotPulse.cancel();
-        }
-        if (overlayView != null && windowManager != null) {
+        if (pillDotPulse != null) pillDotPulse.cancel();
+        if (cardDotPulse != null) cardDotPulse.cancel();
+        if (rootFrame != null && windowManager != null) {
             try {
-                windowManager.removeView(overlayView);
+                windowManager.removeView(rootFrame);
             } catch (Exception ignored) {
             }
         }
-        overlayView = null;
+        rootFrame = null;
         pillContainer = null;
+        cardContainer = null;
         overlayShowing = false;
-        lastRenderedMode = "";
+        lastRenderedKey = "";
     }
 
     private String formatDuration(long ms) {
@@ -1133,8 +1782,8 @@ public class FloatingTimerService extends Service {
         Intent launch = new Intent(this, MainActivity.class);
         launch.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                | Intent.FLAG_ACTIVITY_CLEAR_TOP
         );
         launch.putExtra("openTab", "timer");
         startActivity(launch);
@@ -1180,8 +1829,8 @@ public class FloatingTimerService extends Service {
         Intent launch = new Intent(this, MainActivity.class);
         launch.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                | Intent.FLAG_ACTIVITY_CLEAR_TOP
         );
         launch.putExtra("openTab", "timer");
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -1192,17 +1841,28 @@ public class FloatingTimerService extends Service {
     }
 
     private Notification buildOngoingNotification() {
-        long elapsed = getCurrentElapsedMs();
-        boolean isCountdown = "countdown".equals(sMode);
-        boolean isOvertime = isCountdown && elapsed >= sTargetDurationMs && sHasStartedOnce;
+        String mode;
+        boolean running;
+        long target;
+        long elapsed;
+        boolean alarmActive;
+        synchronized (STATE_LOCK) {
+            mode = sMode;
+            running = sRunning;
+            target = sTargetDurationMs;
+            elapsed = getCurrentElapsedMsLocked();
+            alarmActive = isAlarmActiveLocked();
+        }
+        boolean isCountdown = "countdown".equals(mode);
+        boolean isOvertime = isCountdown && elapsed >= target && sHasStartedOnce;
         String label = isCountdown ? "Countdown" : "Stopwatch";
         String clockText;
-        if (isAlarmActive()) {
+        if (alarmActive) {
             clockText = "Time's Up!";
         } else if (isCountdown) {
             clockText = isOvertime
-                ? "+" + formatDuration(elapsed - sTargetDurationMs) + " OT"
-                : formatDuration(Math.max(0L, sTargetDurationMs - elapsed));
+                ? "+" + formatDuration(elapsed - target) + " OT"
+                : formatDuration(Math.max(0L, target - elapsed));
         } else {
             clockText = formatDuration(elapsed);
         }
@@ -1210,18 +1870,18 @@ public class FloatingTimerService extends Service {
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ONGOING_ID)
             .setSmallIcon(R.drawable.ic_float_timer_notif)
             .setContentTitle(label + " · " + clockText)
-            .setContentText(sRunning ? "Tap to return to Tally + Timer" : "Paused · Tap to open")
+            .setContentText(running ? "Tap to return to Tally + Timer" : "Paused · Tap to open")
             .setContentIntent(openAppPendingIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setColor(accentColor)
+            .setColor(sAccentColor)
             .setPriority(NotificationCompat.PRIORITY_LOW);
 
-        if (isAlarmActive()) {
+        if (alarmActive) {
             builder.addAction(0, "Dismiss", servicePendingIntent(ACTION_DISMISS_ALARM, 11));
         } else {
-            builder.addAction(0, sRunning ? "Pause" : "Resume", servicePendingIntent(ACTION_TOGGLE_PAUSE, 12));
+            builder.addAction(0, running ? "Pause" : "Resume", servicePendingIntent(ACTION_TOGGLE_PAUSE, 12));
         }
         builder.addAction(0, "Close", servicePendingIntent(ACTION_STOP, 13));
         return builder.build();
@@ -1250,7 +1910,7 @@ public class FloatingTimerService extends Service {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setColor(accentColor)
+            .setColor(sAccentColor)
             .setDeleteIntent(servicePendingIntent(ACTION_DISMISS_ALARM, 22))
             .addAction(0, "Dismiss", servicePendingIntent(ACTION_DISMISS_ALARM, 21));
 
@@ -1365,6 +2025,90 @@ VECTOR_DRAWABLES = {
         android:pathData="M11,8h2v5h-2zM9,2h6v2H9z" />
 </vector>
 """,
+    "ic_float_collapse.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M6,15 L12,9 L18,15" />
+</vector>
+""",
+    "ic_float_reset.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M3,12a9,9 0,1 0,3 -6.7L3,8M3,3v5h5" />
+</vector>
+""",
+    "ic_float_open.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M14,4h6v6M20,4L11,13M18,14v5a1,1 0,0 1,-1 1H5a1,1 0,0 1,-1 -1V7a1,1 0,0 1,1 -1h5" />
+</vector>
+""",
+    "ic_float_bell.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M18,8a6,6 0,0 0,-12 0c0,7 -3,9 -3,9h18s-3,-2 -3,-9M13.73,21a2,2 0,0 1,-3.46 0" />
+</vector>
+""",
+    "ic_float_vibrate.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M8,5h8a1,1 0,0 1,1 1v12a1,1 0,0 1,-1 1H8a1,1 0,0 1,-1 -1V6a1,1 0,0 1,1 -1zM3,9l1.5,1.5L3,12l1.5,1.5L3,15M21,9l-1.5,1.5L21,12l-1.5,1.5L21,15" />
+</vector>
+""",
+    "ic_float_bell_off.xml": """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M13.73,21a2,2 0,0 1,-3.46 0M18.63,13A17.89,17.89 0,0 1,18 8M6.26,6.26A5.86,5.86 0,0 0,6 8c0,7 -3,9 -3,9h14M18,8a6,6 0,0 0,-9.33 -5M2,2l20,20" />
+</vector>
+""",
 }
 
 
@@ -1396,6 +2140,43 @@ def patch_manifest() -> None:
         return
     content = manifest_path.read_text(encoding="utf-8")
 
+    # Enforce android:launchMode="singleTop" on MainActivity so reopening from overlay never recreates/resets it
+    ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+    ET.register_namespace("tools", "http://schemas.android.com/tools")
+    android_ns = "{http://schemas.android.com/apk/res/android}"
+    root = ET.fromstring(content)
+
+    app_el = root.find("application")
+    if app_el is not None:
+        for activity in app_el.findall("activity"):
+            act_name = activity.get(f"{android_ns}name", "")
+            if act_name.endswith("MainActivity"):
+                activity.set(f"{android_ns}launchMode", "singleTop")
+
+        existing_service = any(
+            srv.get(f"{android_ns}name", "").endswith("FloatingTimerService")
+            for srv in app_el.findall("service")
+        )
+        if not existing_service:
+            srv_el = ET.SubElement(
+                app_el,
+                "service",
+                {
+                    f"{android_ns}name": ".FloatingTimerService",
+                    f"{android_ns}enabled": "true",
+                    f"{android_ns}exported": "false",
+                    f"{android_ns}foregroundServiceType": "specialUse",
+                },
+            )
+            ET.SubElement(
+                srv_el,
+                "property",
+                {
+                    f"{android_ns}name": "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+                    f"{android_ns}value": "Floating timer overlay and background countdown alarm",
+                },
+            )
+
     permissions = [
         "android.permission.VIBRATE",
         "android.permission.SYSTEM_ALERT_WINDOW",
@@ -1404,29 +2185,20 @@ def patch_manifest() -> None:
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.WAKE_LOCK",
     ]
-    added_perms = []
+    existing_perms = {el.get(f"{android_ns}name") for el in root.findall("uses-permission")}
     for perm in permissions:
-        if f'android:name="{perm}"' not in content:
-            added_perms.append(f'    <uses-permission android:name="{perm}" />')
-    if added_perms:
-        content = content.replace("</manifest>", "\n".join(added_perms) + "\n</manifest>", 1)
+        if perm not in existing_perms:
+            ET.SubElement(root, "uses-permission", {f"{android_ns}name": perm})
 
-    if "FloatingTimerService" not in content:
-        service_xml = (
-            '        <service\n'
-            '            android:name=".FloatingTimerService"\n'
-            '            android:enabled="true"\n'
-            '            android:exported="false"\n'
-            '            android:foregroundServiceType="specialUse">\n'
-            '            <property\n'
-            '                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n'
-            '                android:value="Floating timer overlay and background countdown alarm" />\n'
-            '        </service>\n'
-        )
-        content = content.replace("</application>", service_xml + "    </application>", 1)
-
-    manifest_path.write_text(content, encoding="utf-8")
-    print("Patched AndroidManifest.xml with overlay, foreground service, notifications, and wake lock")
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="    ")
+    manifest_path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        + ET.tostring(root, encoding="unicode")
+        + "\n",
+        encoding="utf-8",
+    )
+    print("Patched AndroidManifest.xml with singleTop launchMode, overlay permissions, and FloatingTimerService")
 
 
 def patch_styles() -> None:
