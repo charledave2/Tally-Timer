@@ -47,6 +47,7 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
+  const [floatingActive, setFloatingActive] = useState(false);
   const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
   const { isInstallable, isInstalled } = usePWAInstall();
   const [tourStep, setTourStep] = useState<1 | 2 | null>(() => {
@@ -144,7 +145,16 @@ export default function App() {
 
         if (config.mode === 'countdown') {
           if (elapsed >= config.targetDurationMs && !prev.overtimeAlerted) {
-            fireFeedback('complete', activeSettings);
+            const bridge = (
+              window as unknown as {
+                TPTNative?: { isOverlayActive?: () => boolean; startFloatingTimer?: unknown };
+              }
+            ).TPTNative;
+            const hasNativeService = typeof bridge?.startFloatingTimer === 'function';
+            // In native APK, FloatingTimerService plays the loud USAGE_ALARM loop & vibration
+            if (!hasNativeService) {
+              fireFeedback('complete', activeSettings);
+            }
             triggerVisualFlash('Overtime');
             return {
               ...prev,
@@ -365,7 +375,15 @@ export default function App() {
     });
   }, []);
 
+  const dismissNativeAlarm = useCallback(() => {
+    const bridge = (
+      window as unknown as { TPTNative?: { dismissTimerAlarm?: () => void } }
+    ).TPTNative;
+    bridge?.dismissTimerAlarm?.();
+  }, []);
+
   const handleRestartTimer = useCallback(() => {
+    dismissNativeAlarm();
     primeAudioContext();
     const now = Date.now();
     setNowMs(now);
@@ -379,9 +397,10 @@ export default function App() {
       overtimeAlerted: false,
       laps: [],
     }));
-  }, []);
+  }, [dismissNativeAlarm]);
 
   const handleResetTimer = useCallback(() => {
+    dismissNativeAlarm();
     setNowMs(Date.now());
     setTimer((prev) => {
       if (prev.accumulatedMs === 0 && prev.status === 'idle') return prev;
@@ -396,9 +415,10 @@ export default function App() {
         laps: [],
       };
     });
-  }, []);
+  }, [dismissNativeAlarm]);
 
   const handleSaveTimer = useCallback(() => {
+    dismissNativeAlarm();
     const now = Date.now();
     const currentElapsed = getTimerElapsedMs(timer, now);
     if (currentElapsed === 0 && timer.status === 'idle') return;
@@ -438,7 +458,7 @@ export default function App() {
     } else {
       showToast(`Saved ${timer.config.mode}: ${formatClock(currentElapsed)}`);
     }
-  }, [timer, showToast]);
+  }, [timer, showToast, dismissNativeAlarm]);
 
   const handleLap = useCallback(() => {
     primeAudioContext();
@@ -630,6 +650,156 @@ export default function App() {
     bridge?.setVolumeMode?.(activeTab === 'tally' && !historyOpen);
   }, [activeTab, historyOpen]);
 
+  // Helper to serialize timer state for native FloatingTimerService
+  const buildFloatingPayload = useCallback(() => {
+    const accentHex = isDark ? activePalette.darkAccent : activePalette.lightAccent;
+    return JSON.stringify({
+      mode: timer.config.mode,
+      running: timer.status === 'running',
+      targetDurationMs: timer.config.targetDurationMs,
+      accumulatedMs: timer.accumulatedMs,
+      anchorTimestamp: timer.anchorTimestamp ?? 0,
+      overtimeAlerted: Boolean(timer.overtimeAlerted),
+      accentHex,
+      isDark,
+      soundEnabled: settings.soundEnabled,
+      hapticsEnabled: settings.hapticsEnabled,
+    });
+  }, [
+    timer,
+    isDark,
+    activePalette,
+    settings.soundEnabled,
+    settings.hapticsEnabled,
+  ]);
+
+  // Keep native FloatingTimerService synced with React timer/theme/sound changes
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        TPTNative?: { syncFloatingTimer?: (json: string) => void };
+      }
+    ).TPTNative;
+    if (typeof bridge?.syncFloatingTimer !== 'function') return;
+    bridge.syncFloatingTimer(buildFloatingPayload());
+  }, [buildFloatingPayload]);
+
+  // Listen for actions from FloatingTimerService (Pause/Resume/Dismiss/Tap-to-open/Overlay permission)
+  useEffect(() => {
+    const onNativeTimerAction = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          event?: string;
+          mode?: TimerMode;
+          running?: boolean;
+          targetDurationMs?: number;
+          accumulatedMs?: number;
+          overlayVisible?: boolean;
+          alarmTriggered?: boolean;
+        }>
+      ).detail;
+      if (!detail) return;
+      if (typeof detail.overlayVisible === 'boolean') {
+        setFloatingActive(detail.overlayVisible);
+      }
+      if (detail.event === 'overlay_hidden') {
+        setFloatingActive(false);
+        return;
+      }
+      if (detail.event === 'alarm_triggered') {
+        triggerVisualFlash('Overtime');
+      }
+      const now = Date.now();
+      setNowMs(now);
+      setTimer((prev) => {
+        const nextMode: TimerMode =
+          detail.mode === 'stopwatch' ? 'stopwatch' : 'countdown';
+        const nextRunning = Boolean(detail.running);
+        const nextAccum =
+          typeof detail.accumulatedMs === 'number'
+            ? Math.max(0, detail.accumulatedMs)
+            : prev.accumulatedMs;
+        const nextStatus = nextRunning
+          ? 'running'
+          : nextAccum > 0
+          ? 'paused'
+          : 'idle';
+        return {
+          ...prev,
+          config: {
+            ...prev.config,
+            mode: nextMode,
+            targetDurationMs:
+              typeof detail.targetDurationMs === 'number'
+                ? Math.max(1000, detail.targetDurationMs)
+                : prev.config.targetDurationMs,
+          },
+          status: nextStatus,
+          accumulatedMs: nextAccum,
+          anchorTimestamp: nextRunning ? now : null,
+          overtimeAlerted: Boolean(detail.alarmTriggered || prev.overtimeAlerted),
+        };
+      });
+    };
+
+    const onOpenTimerTab = () => {
+      setHistoryOpen(false);
+      setThemeMenuOpen(false);
+      setActiveTab('timer');
+    };
+
+    const onOverlayPermissionChanged = (e: Event) => {
+      const granted = Boolean((e as CustomEvent<{ granted?: boolean }>).detail?.granted);
+      if (granted) {
+        setFloatingActive(true);
+        showToast('Floating timer enabled');
+      }
+    };
+
+    window.addEventListener('tpt:native-timer-action', onNativeTimerAction);
+    window.addEventListener('tpt:open-timer-tab', onOpenTimerTab);
+    window.addEventListener('tpt:overlay-permission-changed', onOverlayPermissionChanged);
+    return () => {
+      window.removeEventListener('tpt:native-timer-action', onNativeTimerAction);
+      window.removeEventListener('tpt:open-timer-tab', onOpenTimerTab);
+      window.removeEventListener('tpt:overlay-permission-changed', onOverlayPermissionChanged);
+    };
+  }, [triggerVisualFlash, showToast]);
+
+  const handleToggleFloating = useCallback(() => {
+    const bridge = (
+      window as unknown as {
+        TPTNative?: {
+          canDrawOverlays?: () => boolean;
+          startFloatingTimer?: (json: string) => boolean;
+          stopFloatingTimer?: () => void;
+          isOverlayActive?: () => boolean;
+        };
+      }
+    ).TPTNative;
+
+    if (typeof bridge?.startFloatingTimer !== 'function') {
+      showToast('Floating timer works in the Android APK');
+      return;
+    }
+
+    const currentlyActive = Boolean(bridge.isOverlayActive?.() || floatingActive);
+    if (currentlyActive) {
+      bridge.stopFloatingTimer?.();
+      setFloatingActive(false);
+      showToast('Floating timer closed');
+      return;
+    }
+
+    const started = bridge.startFloatingTimer(buildFloatingPayload());
+    if (started) {
+      setFloatingActive(true);
+      showToast('Floating timer enabled');
+    } else {
+      showToast('Allow "Display over other apps" to enable');
+    }
+  }, [floatingActive, buildFloatingPayload, showToast]);
+
   const finishOnboarding = useCallback(() => {
     setTourStep(null);
     try {
@@ -784,6 +954,8 @@ export default function App() {
                 showMilliseconds: !prev.showMilliseconds,
               }))
             }
+            floatingActive={floatingActive}
+            onToggleFloating={handleToggleFloating}
           />
         )}
       </div>

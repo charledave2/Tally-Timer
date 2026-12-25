@@ -4,6 +4,7 @@ import {
   BellOff,
   Flag,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   Save,
@@ -35,6 +36,8 @@ interface TimerPageProps {
   onUpdateConfig: (patch: Partial<TimerConfig>) => void;
   onToggleSound: () => void;
   onToggleMilliseconds: () => void;
+  floatingActive: boolean;
+  onToggleFloating: () => void;
 }
 
 const MODE_OPTIONS: { id: TimerMode; label: string }[] = [
@@ -89,6 +92,8 @@ export function TimerPage({
   onUpdateConfig,
   onToggleSound,
   onToggleMilliseconds,
+  floatingActive,
+  onToggleFloating,
 }: TimerPageProps) {
   const [configOpen, setConfigOpen] = useState(false);
   const [minsText, setMinsText] = useState(() => splitDuration(timer.config.targetDurationMs).mins);
@@ -178,9 +183,22 @@ export function TimerPage({
         />
       )}
 
-      {/* Sub-header row: Set time / Alerts chip on right */}
+      {/* Sub-header row: Floating pop-out button + Set time / Alerts chip on right */}
       {!focusMode ? (
-        <div className="flex items-center justify-end gap-3 pt-0.5 sm:pt-1 shrink-0">
+        <div className="flex items-center justify-end gap-2 pt-0.5 sm:pt-1 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleFloating}
+            aria-label={floatingActive ? 'Hide floating timer' : 'Open floating timer'}
+            aria-pressed={floatingActive}
+            title={floatingActive ? 'Hide floating timer' : 'Floating timer'}
+            className={`tap-press tpt-float w-[36px] h-[36px] sm:w-[38px] sm:h-[38px] rounded-full flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+              floatingActive ? 'text-accent ring-2 ring-accent/35' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            <PictureInPicture2 className="w-[15px] h-[15px] sm:w-4 sm:h-4" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={openConfig}
